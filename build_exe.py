@@ -163,7 +163,47 @@ def main() -> int:
     print(f"  可执行文件: {exe}")
     print(f"  文件大小  : {fmt_size(exe.stat().st_size)}")
     print(f"  整个目录  : {fmt_size(total)}")
+
+    # release 模式顺便打 zip：打包和压缩在同一流程里，
+    # 避免"打包时干净、几小时后手动压缩时 dist/data 已被测试数据污染"。
+    # 2026-12-03 实际踩到：20:08 打包干净，之后又跑了实时采集，
+    # 20:45 手动 Compress-Archive 把 10 个个人数据文件一起打进了发布包。
+    if release:
+        ver = _read_version()
+        zip_path = DIST / f"{NAME}-v{ver}-win64.zip"
+        if zip_path.exists():
+            zip_path.unlink()
+        print(f"\n压缩发布包 -> {zip_path.name}")
+        shutil.make_archive(str(zip_path.with_suffix("")), "zip",
+                            root_dir=str(DIST), base_dir=NAME)
+        if not zip_path.exists():
+            print("  ✗ 压缩失败")
+            return 1
+        # 压缩后再验一次：zip 里不能有任何 json
+        import zipfile
+        with zipfile.ZipFile(zip_path) as zf:
+            bad = [n for n in zf.namelist() if n.lower().endswith(".json")]
+        if bad:
+            print(f"  ✗ zip 里有 {len(bad)} 个 json，删除该包：")
+            for n in bad[:5]:
+                print(f"      {n}")
+            zip_path.unlink()
+            return 1
+        print(f"  ✓ 已确认 zip 无个人数据")
+        print(f"  {zip_path.name}  {fmt_size(zip_path.stat().st_size)}")
+
     return 0
+
+
+def _read_version() -> str:
+    """从 app.py 里读 __version__，避免版本号两处不一致。"""
+    try:
+        for line in (ROOT / "app.py").read_text(encoding="utf-8").splitlines():
+            if line.startswith("__version__"):
+                return line.split("=", 1)[1].strip().strip('"\'')
+    except OSError:
+        pass
+    return "0.0.0"
 
 
 if __name__ == "__main__":
