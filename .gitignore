@@ -62,3 +62,13 @@ build_log.txt
 local_settings.py
 # 根目录的开发截图（含个人成绩）一并忽略
 shot_*.png
+
+# ---------- 本地开发文件（不发布）----------
+# 交接文档：内部维护用，含大量实测数据与个人成绩
+HANDOVER.md
+
+# 自检 / 验证脚本：本地开发用，依赖个人 data/
+check_*.py
+test_*.py
+verify_*.py
+smoke_test.py

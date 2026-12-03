@@ -2,8 +2,6 @@
 
 Assetto Corsa 共享内存遥测的离线分析与可视化工具。
 
-> 接手维护请先读 [HANDOVER.md](HANDOVER.md) —— 那里记录了踩过的坑、关键决策和下一步计划。
-> 本文档只讲"怎么用"和"实现要点"。
 
 ## 快速开始
 
@@ -48,8 +46,6 @@ export AC_ROOT=/path/to/assettocorsa    # Linux/Wine
 这些目录一旦产生都含**个人驾驶记录**（圈速、时间戳、赛道与车型）。
 如果你要提交自己的数据，请先确认不介意公开。
 
-仓库里那些 `check_*.py` 自检脚本需要 `data/` 才能跑，没有数据时会报
-"找不到文件"，这是预期行为（它们本来就是本地验证用）。
 
 ## 当前状态：回放 + 实时
 
@@ -133,10 +129,8 @@ export AC_ROOT=/path/to/assettocorsa    # Linux/Wine
 ## 打包成 exe
 
 ```bash
-python build_exe.py              # 打包，附带 data/（含示例遥测）
+python build_exe.py              # 打包，附带 data/
 python build_exe.py --no-data    # 打包，不带 data/（体积小 120 MB）
-python verify_exe.py             # 验证 exe 能启动并出窗口
-python verify_exe_tabs.py        # 逐个 Tab 截图验证
 ```
 
 产物：`dist/AC遥测分析/AC遥测分析.exe`，整个 `dist/AC遥测分析/` 文件夹一起分发。
@@ -159,27 +153,21 @@ python app.py
 
 依赖：Python 3.10+、**PySide6 6.12.1 + pyqtgraph 0.14.0**、numpy。
 
-自测：
+启动自检（不需要游戏、不需要数据）：
 
 ```bash
-python smoke_test.py          # 数据层：加载 + 圈次分割
-python test_qt_panels.py      # 四个面板渲染 + 截图到 shots/
-python test_qt_live.py        # 实时页（合成数据，不需要游戏）
-python test_qt_live_real.py   # 实时页真游戏联调（需 AC 在跑）
-python test_offline.py        # 逐圈存档 + 回读核对（合成数据）
-python check_sectors.py       # 分段时间自洽性检查
-python check_records.py       # 历史记录 + 四色配色校验
-python check_integrity.py     # 圈完整性校验（拦截瞬移假圈）
-python check_new_features.py  # 导出 / 差值视图 / 实时对比参照
-python check_track_modes.py   # 赛道俯视三种模式
-python check_map_accuracy.py  # 地图边界测量精度（对照 AI 线真值）
-python check_map_and_ai.py    # 地图测量 + AI 中心线解析与叠加
-python check_focus_zoom.py    # 点击曲线放大单图（含真实鼠标点击）
-python check_axis_align_zoom.py # 横轴对齐 + 缩放 1x~10x
-python check_y_lock_sector.py  # 纵轴锁定 + sector 跟随缩放
-python check_mini_sector.py    # 25 段 mini sector
-python check_bar_alignment.py  # 条形与图表/曲线左右对齐
-python record_flag.py 420     # 后台记录 flag 全程变化（方格旗补测用）
+python app.py --selftest
+```
+
+会逐项检查核心能力是否就位（AI 中心线解析、25 段 mini sector、
+三面板缩放、纵轴锁定等），输出 `SELFTEST <名称> OK`。
+
+辅助工具：
+
+```bash
+python organize_data.py        # 预演：把 data/ 按「赛道_车辆」分目录
+python organize_data.py --apply   # 真正移动
+python record_flag.py 420      # 后台记录 flag 全程变化（方格旗等场景补测）
 ```
 
 ## 代码结构
@@ -248,20 +236,32 @@ json 格式：
 ## 结构
 
 ```
-app.py                 入口（PySide6 版）
-app_tk.py              入口（tkinter 版，回退用）
-smoke_test.py          数据层冒烟测试（不启动 GUI）
-core/structures.py     physics/graphics/static 三块结构体解析
-core/session.py        Session/Lap/Frame 模型、加载、圈次分割、进度重采样
-core/live.py           实时接入：共享内存读取 + 后台采样线程 + 落盘
-ui/theme.py            深色配色（两套 UI 共用）
-ui/common.py           纯数据函数（ERS 功率、挡位补零、阶梯展开），两套 UI 共用
-ui/qt_plots.py         Qt 版：主曲线 / 轮胎 / G-G / 赛道俯视
-ui/qt_live_panel.py    Qt 版：实时监控面板
-ui/qt_mainwindow.py    Qt 版：主窗口
-ui/plots.py            tkinter 版：四个面板（回退）
-ui/live_panel.py       tkinter 版：实时面板（回退）
-ui/mainwindow.py       tkinter 版：主窗口（回退）
+app.py                   入口（也支持 --selftest 自检）
+build_exe.py             一键打包成 exe
+ac_telemetry.spec        PyInstaller 配置
+organize_data.py         按「赛道_车辆」整理 data/ 目录
+record_flag.py           后台记录 flag 字段变化（补测用）
+
+core/                    纯逻辑层，不依赖 GUI
+  structures.py          physics/graphics/static 三块结构体解析
+  session.py             Session/Lap/Frame 模型、加载、圈次分割、进度重采样
+  live.py                实时接入：共享内存读取 + 后台采样线程 + 落盘
+  records.py             跨会话最快圈记录读写
+  export.py              导出 PNG / CSV
+  track_map.py           AC 赛道地图（map.png + map.ini）、边界测量
+  ai_line.py             AI 中心线解析（ai/fast_lane.ai，全精度世界坐标）
+  mini_sector.py         25 段 mini sector 计算
+
+ui/                      PySide6 界面
+  theme.py               深色配色
+  common.py              纯数据函数（ERS 功率、挡位补零、阶梯展开）
+  sector_bar.py          S1/S2/S3 分段条
+  mini_sector_bar.py     25 段 mini sector 条
+  qt_plots.py            主曲线（四联）/ 轮胎 / G-G
+  track_panel.py         赛道俯视（单圈 / 多圈叠加 / 差异）
+  delta_panel.py         差值视图
+  qt_live_panel.py       实时监控面板
+  qt_mainwindow.py       主窗口
 ```
 
 ## 关键实现要点
