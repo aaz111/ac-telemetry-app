@@ -1,0 +1,590 @@
+"""
+PySide6 版实时监控页。
+
+绘图用【预建曲线 + setData 增量刷新】，不每帧 cla() 重建坐标轴。
+
+性能要点
+--------
+pyqtgraph 的 setData 只更新顶点缓冲，不重建 item 树；
+matplotlib 的 cla() + 重绘要重新排版整套 axes，实测差距 10 倍以上。
+
+线程安全
+--------
+采样线程只往 LiveSession 的 list 里追加 Frame；QTimer 在 GUI 线程
+每 100 ms 取一次快照并刷新绘图。绘图对象绝不在采样线程里碰。
+"""
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+import pyqtgraph as pg
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QFont
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QHBoxLayout, QLabel,
+                               QMessageBox, QPushButton, QVBoxLayout, QWidget)
+
+from core.live import LiveError, LiveSession, game_running
+from core.records import get_record, load_records, session_key
+from core.session import data_dir, fmt_laptime
+from .common import ers_power_kw, fill_zero, gear_text, steps_post
+from .qt_plots import (_PlotBox, _brush, _empty_hint, _hide_hint, _pen,
+                       _set_left_label, _style_plot)
+from .theme import C
+
+DATA_DIR = data_dir()
+
+
+def group_dir(static) -> Path:
+    """
+    按「赛道_车辆」生成保存目录，与 organize_data.py 的规则一致。
+
+    数据目录从 2026-12-02 起按 <赛道>_<车辆>/ 分组，实时保存也要遵守，
+    否则新采的文件全堆在 data/ 根目录，下拉列表又乱回去。
+    """
+    import re
+
+    def safe(s: str) -> str:
+        s = (s or "unknown").strip().lower()
+        s = re.sub(r"[^a-z0-9]+", "_", s)
+        return s.strip("_") or "unknown"
+
+    if static is None:
+        return DATA_DIR
+    track = safe(static.track)
+    cfg = safe(getattr(static, "trackConfiguration", "") or "")
+    if cfg and cfg != "unknown":
+        cfg = cfg[len("layout_"):] if cfg.startswith("layout_") else cfg
+        track = f"{track}_{cfg}"
+    return DATA_DIR / f"{track}_{safe(static.carModel)}"
+
+DASH = Qt.DashLine
+
+
+class LivePanel(QWidget):
+    """实时监控主面板。"""
+
+    REFRESH_MS = 100
+    WINDOW_S = 40.0
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.live: LiveSession | None = None
+        self._paused = False
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(8, 6, 8, 6)
+        lay.setSpacing(4)
+
+        self._build_toolbar(lay)
+        self._build_stats(lay)
+
+        self.glw = pg.GraphicsLayoutWidget()
+        self.glw.ci.layout.setVerticalSpacing(10)
+        lay.addWidget(self.glw, 1)
+
+        self._build_plot()
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(self.REFRESH_MS)
+        self._timer.timeout.connect(self._tick)
+
+    # ------------------------------------------------------------ 工具条
+    def _build_toolbar(self, lay: QVBoxLayout) -> None:
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+
+        self.btn_conn = QPushButton("连接游戏")
+        self.btn_conn.setFixedWidth(96)
+        self.btn_conn.clicked.connect(self._toggle)
+        bar.addWidget(self.btn_conn)
+
+        self.btn_save = QPushButton("保存数据")
+        self.btn_save.setFixedWidth(96)
+        self.btn_save.setEnabled(False)
+        self.btn_save.clicked.connect(self._save)
+        bar.addWidget(self.btn_save)
+
+        self.chk_autosave = QCheckBox("按圈自动存档")
+        self.chk_autosave.toggled.connect(self._on_autosave)
+        bar.addWidget(self.chk_autosave)
+
+        self.chk_compare = QCheckBox("对比最快圈")
+        self.chk_compare.toggled.connect(self._on_compare)
+        bar.addWidget(self.chk_compare)
+
+        lbl = QLabel("采样率")
+        lbl.setStyleSheet(f"color:{C['text_dim']};font-size:8pt;")
+        bar.addWidget(lbl)
+
+        self.cmb_hz = QComboBox()
+        self.cmb_hz.addItems(["10", "20", "30", "60"])
+        self.cmb_hz.setCurrentText("30")
+        self.cmb_hz.setFixedWidth(64)
+        bar.addWidget(self.cmb_hz)
+
+        self.var_status = QLabel("未连接")
+        self.var_status.setStyleSheet(f"color:{C['text_dim']};font-size:8pt;")
+        bar.addWidget(self.var_status)
+        bar.addStretch(1)
+
+        self.var_hint = QLabel("")
+        self.var_hint.setStyleSheet(f"color:{C['text_dim']};font-size:8pt;")
+        bar.addWidget(self.var_hint)
+        lay.addLayout(bar)
+
+    # ------------------------------------------------------------ 状态卡
+    def _build_stats(self, lay: QVBoxLayout) -> None:
+        card = QWidget()
+        card.setStyleSheet(f"background:{C['panel']};border-radius:4px;")
+        inner = QHBoxLayout(card)
+        inner.setContentsMargins(14, 8, 14, 8)
+        inner.setSpacing(18)
+
+        self._stat: dict[str, QLabel] = {}
+        cols = [
+            ("speed", "速度", C["speed"], 6),
+            ("gear", "挡位", C["gear_line"], 4),
+            ("rpm", "转速", C["rpm"], 7),
+            ("gas", "油门", C["gas"], 5),
+            ("brake", "刹车", C["brake"], 5),
+            ("ers", "电量", C["ers"], 5),
+            ("lap", "当前圈", C["accent"], 9),
+            ("best", "最快圈", C["ers_reg"], 9),
+        ]
+        for key, label, color, width in cols:
+            box = QVBoxLayout()
+            box.setSpacing(0)
+            t = QLabel(label)
+            t.setStyleSheet(f"color:{C['text_dim']};font-size:7pt;"
+                            f"background:transparent;")
+            box.addWidget(t)
+            v = QLabel("--")
+            v.setFont(QFont("Consolas", 16, QFont.Bold))
+            v.setStyleSheet(f"color:{color};background:transparent;")
+            v.setMinimumWidth(width * 11)
+            box.addWidget(v)
+            inner.addLayout(box)
+            self._stat[key] = v
+        inner.addStretch(1)
+        lay.addWidget(card)
+
+        self.var_env = QLabel("")
+        self.var_env.setStyleSheet(f"color:{C['text_dim']};font-size:7pt;")
+        lay.addWidget(self.var_env)
+
+    # ------------------------------------------------------------ 曲线
+    def _build_plot(self) -> None:
+        """一次性建好所有 item，之后只 setData。"""
+        self.glw.clear()
+        self._boxes = {}
+        b_p = _PlotBox(self.glw, 0)
+        b_g = _PlotBox(self.glw, 1, right=("km/h", C["speed"]))
+        b_e = _PlotBox(self.glw, 2, right=("kW", C["ers_out"]))
+        self._boxes = {"pedal": b_p, "gear": b_g, "ers": b_e}
+
+        for i, h in enumerate((110, 115, 85)):
+            self.glw.ci.layout.setRowStretchFactor(i, h)
+
+        _style_plot(b_p.pi, hide_x=True)
+        _set_left_label(b_p.pi, "踏板 %")
+        b_p.pi.setTitle("油门 / 刹车（最近 40 秒）", color=C["text_dim"],
+                        size="9pt")
+        b_p.pi.setYRange(-3, 108, padding=0)
+
+        _style_plot(b_g.pi, hide_x=True)
+        _set_left_label(b_g.pi, "挡位")
+        b_g.pi.setTitle("挡位 / 速度", color=C["text_dim"], size="9pt")
+        b_g.pi.setYRange(-0.5, 10.5, padding=0)
+
+        _style_plot(b_e.pi, show_x_label=True, xlabel="时间 (s)")
+        _set_left_label(b_e.pi, "电量 %")
+        b_e.pi.setTitle("电量 / 放电功率", color=C["text_dim"], size="9pt")
+        b_e.pi.setYRange(-3, 105, padding=0)
+
+        b_g.pi.setXLink(b_p.pi)
+        b_e.pi.setXLink(b_p.pi)
+
+        # 空态也先把范围定死，否则 pyqtgraph 用默认 ±400 且自动加 ×0.001 前缀
+        b_p.freeze_y(-3, 108)
+        b_p.freeze_x(0, self.WINDOW_S)
+        b_g.freeze_y(-0.5, 10.5)
+        b_g.freeze_y(0, 320, right=True)
+        b_e.freeze_y(-3, 105)
+        b_e.freeze_y(-500, 500, right=True)
+
+        def curve(box, color, width=1.4, alpha=1.0, vb=None, dash=False,
+                  z=5):
+            it = pg.PlotDataItem(
+                pen=_pen(color, width, alpha, DASH if dash else Qt.SolidLine))
+            it.setZValue(z)
+            box.add(vb or box.vb, it)
+            return it
+
+        def fill(box, color, alpha, vb=None, z=-10):
+            """
+            填充用原生 fillLevel，不用 FillBetweenItem。
+
+            FillBetweenItem 每次 setData 都重算多边形（实测 2 ms/条），
+            实时页六条填充就是 12 ms；原生填充 0.056 ms。
+            """
+            it = pg.PlotDataItem(pen=pg.mkPen(None),
+                                 brush=_brush(color, alpha), fillLevel=0.0)
+            it.setZValue(z)
+            box.add(vb or box.vb, it)
+            return it
+
+        self._it = {
+            "gas": curve(b_p, C["gas"]),
+            "brk": curve(b_p, C["brake"]),
+            "spd": curve(b_g, C["speed"], vb=b_g.rvb, z=2),
+            "gear": curve(b_g, C["gear_line"], 1.1, z=3),
+            "chg": curve(b_e, C["ers"]),
+            "kw": curve(b_e, C["ers_out"], 1.0, vb=b_e.rvb),
+        }
+        self._fill = {
+            "gas": fill(b_p, C["gas"], 0.20),
+            "brk": fill(b_p, C["brake"], 0.20),
+            "spd": fill(b_g, C["speed"], 0.10, vb=b_g.rvb, z=1),
+            "chg": fill(b_e, C["ers"], 0.08),
+            "kw_pos": fill(b_e, C["ers_reg"], 0.20, vb=b_e.rvb),
+            "kw_neg": fill(b_e, C["ers_out"], 0.20, vb=b_e.rvb),
+        }
+
+        # 对比模式的虚线参照
+        self._cmp = {
+            "gas": curve(b_p, C["gas"], 1.0, 0.45, dash=True, z=4),
+            "brk": curve(b_p, C["brake"], 1.0, 0.45, dash=True, z=4),
+            "spd": curve(b_g, C["speed_dim"], 1.0, 0.5, vb=b_g.rvb, dash=True,
+                         z=1),
+            "gear": curve(b_g, C["gear_line"], 0.9, 0.45, dash=True, z=2),
+            "chg": curve(b_e, C["ers_reg"], 1.0, 0.45, dash=True),
+        }
+        for it in self._cmp.values():
+            it.setVisible(False)
+
+        self._empty = None
+        # 只盖绘图区，不盖工具栏和仪表 —— 否则「连接游戏」按钮点不到
+        _empty_hint(self, "未连接 —— 点「连接游戏」开始采集",
+                    target=self.glw)
+
+    # ------------------------------------------------------------ 开关
+    def _on_autosave(self, on: bool) -> None:
+        if not self.live:
+            return
+        if on:
+            d = group_dir(self.live.static) / "laps"
+            self.live.auto_save_dir = d
+            self.var_hint.setText(f"自动存档到 {d.parent.name}/laps/")
+        else:
+            self.live.auto_save_dir = None
+            self.var_hint.setText("已关闭自动存档")
+
+    def _best_ref(self):
+        """
+        对比参照圈：优先【历史最快】（跨会话），没有才用本次会话最快。
+
+        为什么优先历史：本次刚跑的前几圈通常不是最快，拿它当参照没意义；
+        历史记录才是真正的目标。但历史圈可能来自别的文件，没有帧数据，
+        所以只有它的帧能拿到时才用 —— 否则退回本次会话最快。
+
+        返回 (lap, 来源说明)。
+        """
+        if not self.live:
+            return None, ""
+
+        # ① 历史记录：先看本会话里有没有那一圈（同一次采集才可能对上）
+        hist_lap = 0.0
+        hist_src = ""
+        try:
+            st = self.live.static
+            if st is not None:
+                fake = type("X", (), {"static": st})()
+                rec = get_record(load_records(), session_key(fake))
+                hist_lap = float(rec.get("lap") or 0.0)
+                if hist_lap > 0:
+                    hist_src = f"历史最快 {fmt_laptime(hist_lap)}"
+        except Exception:
+            hist_lap = 0.0
+
+        # ② 本次会话完成的圈
+        best = self.live.best_lap()
+        if hist_lap > 0:
+            # 会话里有没有圈速等于历史最快（容差 0.5ms）
+            for lap in self.live.laps:
+                if lap.valid and abs(lap.lap_time_s - hist_lap) < 5e-4:
+                    return lap, hist_src
+            # 历史圈不在这份数据里：若本次最快比历史还快，就用本次
+            if best is not None and best.lap_time_s <= hist_lap + 5e-4:
+                return best, f"本次最快 {fmt_laptime(best.lap_time_s)}"
+            # 否则只能用本次最快，并说明历史圈不在本场数据里
+            if best is not None:
+                return best, (f"本次最快 {fmt_laptime(best.lap_time_s)}"
+                              f"（历史 {fmt_laptime(hist_lap)} 不在本场数据里）")
+            return None, hist_src
+
+        if best is not None:
+            return best, f"本次最快 {fmt_laptime(best.lap_time_s)}"
+        return None, ""
+
+    def _on_compare(self, on: bool) -> None:
+        if on:
+            best, src = self._best_ref()
+            if best is None:
+                self.chk_compare.blockSignals(True)
+                self.chk_compare.setChecked(False)
+                self.chk_compare.blockSignals(False)
+                self.var_hint.setText("还没有可对比的圈")
+                return
+            self.var_hint.setText(
+                f"对比模式：当前圈 vs 第{best.index}圈 "
+                f"{fmt_laptime(best.lap_time_s)}   （{src}）")
+        else:
+            self.var_hint.setText("")
+        self._redraw()
+
+    # ------------------------------------------------------------ 连接
+    def _toggle(self) -> None:
+        if self.live and self.live.connected:
+            self._disconnect()
+        else:
+            self._connect()
+
+    def _connect(self) -> None:
+        if not game_running():
+            self.var_hint.setText("游戏未运行或未进赛道")
+            QMessageBox.warning(
+                self, "无法连接",
+                "未检测到 acpmf_physics 共享内存。\n\n"
+                "请确认：\n"
+                "  1. Assetto Corsa 正在运行\n"
+                "  2. 已经进入赛道（不是菜单/加载中）")
+            return
+
+        try:
+            hz = float(self.cmb_hz.currentText() or 30)
+        except ValueError:
+            hz = 30.0
+        self.live = LiveSession(sample_hz=hz)
+        try:
+            self.live.connect()
+        except LiveError as e:
+            self.var_hint.setText(f"连接失败: {e}")
+            self.live = None
+            return
+
+        st = self.live.static
+        self.var_env.setText(
+            f"{st.carModel}   |   {st.track}"
+            f"{' / ' + st.trackConfiguration if st.trackConfiguration else ''}"
+            f"   |   {st.trackSplineLength:.0f} m"
+            f"   |   {'ERS ' + f'{st.ersMaxJ/1e6:.1f}MJ' if st.hasHybrid else '无 ERS'}"
+            f"   |   DRS {'有' if st.hasDRS else '无'}")
+        if self.chk_autosave.isChecked():
+            self.live.auto_save_dir = group_dir(st) / "laps"
+        self.btn_conn.setText("断开")
+        self.btn_save.setEnabled(True)
+        self.var_status.setText("采集中")
+        self.chk_compare.blockSignals(True)
+        self.chk_compare.setChecked(False)
+        self.chk_compare.blockSignals(False)
+        self._paused = False
+        _hide_hint(self)
+        self._timer.start()
+
+    def _disconnect(self) -> None:
+        self._timer.stop()
+        if self.live:
+            self.live.close()
+        self.btn_conn.setText("连接游戏")
+        self.btn_save.setEnabled(False)
+        self.var_status.setText("已断开")
+        self.var_hint.setText("")
+        for it in self._cmp.values():
+            it.setVisible(False)
+
+    # ------------------------------------------------------------ 刷新
+    def _tick(self) -> None:
+        if not self.live or not self.live.connected:
+            if self.live and self.live.error:
+                self.var_status.setText(f"已断开：{self.live.error}")
+                self.btn_conn.setText("连接游戏")
+                self.btn_save.setEnabled(False)
+                self._timer.stop()
+            return
+
+        st = self.live.stats()
+        lt = st["latest"]
+        if lt is not None:
+            self._stat["speed"].setText(f"{lt.kmh:.0f}")
+            self._stat["gear"].setText(gear_text(lt.gear))
+            self._stat["rpm"].setText(f"{lt.rpm}")
+            self._stat["gas"].setText(f"{lt.gas*100:.0f}%")
+            self._stat["brake"].setText(f"{lt.brake*100:.0f}%")
+            self._stat["ers"].setText(
+                f"{lt.ersCharge*100:.0f}%" if lt.ersCharge > 0 else "--")
+
+            cur = self.live.current_lap_partial()
+            self._stat["lap"].setText(
+                fmt_laptime(cur.lap_time_s) if cur else "--")
+            best = self.live.best_lap()
+            self._stat["best"].setText(
+                fmt_laptime(best.lap_time_s) if best else "--")
+
+            self.var_status.setText(
+                f"采集中  {st['frames']} 帧  {st['laps']} 圈")
+
+            if self.live.auto_save_dir is not None:
+                saved = self.live.flush_auto_save()
+                if saved:
+                    self.var_hint.setText(
+                        f"已自动存档 {len(self.live.saved_laps)} 圈 → "
+                        f"data/laps/{saved[-1].name}")
+
+        self._redraw()
+
+    def _redraw(self) -> None:
+        if not self.live:
+            return
+        fr = self.live.frames
+        if len(fr) < 5:
+            return
+
+        t_end = fr[-1].t
+        t_start = max(fr[0].t, t_end - self.WINDOW_S)
+        sel = [f for f in fr if f.t >= t_start]
+        if len(sel) < 3:
+            return
+        t = np.asarray([f.t - t_start for f in sel], dtype=float)
+        gas = np.asarray([f.gas * 100 for f in sel])
+        brk = np.asarray([f.brake * 100 for f in sel])
+        gear = np.asarray([f.gear for f in sel], dtype=float)
+        kmh = np.asarray([f.kmh for f in sel])
+        chg = np.asarray([f.ersCharge * 100 for f in sel])
+        maxj = (self.live.static.ersMaxJ if self.live.static else 0) or 4e6
+        kw = ers_power_kw(sel, maxj)
+
+        cmp_mode = self.chk_compare.isChecked()
+        best = self._best_ref()[0] if cmp_mode else None
+        if cmp_mode and best is None:
+            cmp_mode = False
+
+        self._set(self._it["gas"], t, gas)
+        self._set(self._it["brk"], t, brk)
+        self._set(self._it["spd"], t, kmh)
+        self._set(self._it["gear"], *steps_post(t, fill_zero(gear)))
+
+        has_ers = bool(chg.max() > 0.1)
+        self._it["chg"].setVisible(has_ers)
+        self._set(self._it["chg"], t, chg)
+
+        self._fill_to(self._fill["gas"], t, gas, 0)
+        self._fill_to(self._fill["brk"], t, brk, 0)
+        self._fill_to(self._fill["spd"], t, kmh, 0)
+        # 电量从 0 填充会糊住整块底，填到当前最小值上方更清楚
+        chg_base = max(0.0, float(np.min(chg)) - 2.0) if len(chg) else 0.0
+        self._fill_to(self._fill["chg"], t if has_ers else [], chg, chg_base)
+
+        if kw is not None and len(kw) > 2 and float(np.nanmax(np.abs(kw))) > 1:
+            self._it["kw"].setVisible(True)
+            self._set(self._it["kw"], t, kw)
+            self._fill_to(self._fill["kw_pos"], t, np.where(kw > 0, kw, 0.0), 0)
+            self._fill_to(self._fill["kw_neg"], t, np.where(kw < 0, kw, 0.0), 0)
+            lim = max(50.0, float(np.percentile(np.abs(kw), 95)) * 1.15)
+            self._boxes["ers"].freeze_y(-lim, lim, right=True)
+        else:
+            self._it["kw"].setVisible(False)
+            self._fill_to(self._fill["kw_pos"], [], [], 0)
+            self._fill_to(self._fill["kw_neg"], [], [], 0)
+
+        # 对比最快圈
+        for it in self._cmp.values():
+            it.setVisible(False)
+        if cmp_mode and best is not None:
+            bf = best.frames
+            bt = np.asarray([f.t - bf[0].t for f in bf], dtype=float)
+            self._set(self._cmp["gas"], bt,
+                      np.asarray([f.gas * 100 for f in bf]))
+            self._set(self._cmp["brk"], bt,
+                      np.asarray([f.brake * 100 for f in bf]))
+            self._set(self._cmp["spd"], bt,
+                      np.asarray([f.kmh for f in bf]))
+            self._set(self._cmp["gear"], *steps_post(
+                bt, fill_zero(np.asarray([f.gear for f in bf], dtype=float))))
+            if max((f.ersCharge for f in bf), default=0) > 0.01:
+                self._set(self._cmp["chg"], bt,
+                          np.asarray([f.ersCharge * 100 for f in bf]))
+            for it in self._cmp.values():
+                it.setVisible(True)
+
+        # X 范围
+        if cmp_mode and best is not None:
+            xmax = max(best.lap_time_s, float(t[-1])) * 1.02
+            self._boxes["pedal"].freeze_x(0, max(10.0, xmax))
+            self._boxes["pedal"].pi.setTitle(
+                f"油门 / 刹车    当前圈 vs 最快圈 第{best.index}圈 "
+                f"{fmt_laptime(best.lap_time_s)}",
+                color=C["text_dim"], size="9pt")
+        else:
+            self._boxes["pedal"].freeze_x(
+                0, max(self.WINDOW_S, float(t[-1]) * 1.02))
+            self._boxes["pedal"].pi.setTitle(
+                f"油门 / 刹车    窗口 {t[-1]:.0f}s / 共 {t_end:.0f}s",
+                color=C["text_dim"], size="9pt")
+
+        vmax = float(kmh.max())
+        if cmp_mode and best is not None:
+            vmax = max(vmax, max((f.kmh for f in best.frames), default=0))
+        self._boxes["gear"].freeze_y(0, max(60.0, vmax * 1.12), right=True)
+
+        gmax = float(np.nanmax(gear)) if len(gear) else 8.0
+        if cmp_mode and best is not None:
+            gmax = max(gmax, max((f.gear for f in best.frames), default=0))
+        top = max(4.0, min(12.0, gmax + 1.0))
+        self._boxes["gear"].freeze_y(-0.5, top + 0.5)
+
+    @staticmethod
+    def _set(item: pg.PlotDataItem, x, y) -> None:
+        item.setData(x, y)
+
+    @staticmethod
+    def _fill_to(item, x, y, base: float) -> None:
+        x = np.asarray(x, dtype=float)
+        y = np.asarray(y, dtype=float)
+        if len(x) < 2:
+            item.setVisible(False)
+            return
+        item.setVisible(True)
+        item.setFillLevel(float(base))
+        item.setData(x, y)
+
+    # ------------------------------------------------------------ 保存
+    def _save(self) -> None:
+        if not self.live:
+            return
+        st = self.live.stats()
+        if st["frames"] < 10:
+            self.var_hint.setText("数据太少，至少跑几秒")
+            return
+        out = group_dir(self.live.static)
+        out.mkdir(parents=True, exist_ok=True)
+        name = f"live_{datetime.now():%Y%m%d_%H%M%S}.json"
+        try:
+            p = self.live.save(out / name)
+        except Exception as e:
+            self.var_hint.setText(f"保存失败: {e}")
+            return
+        self.var_hint.setText(
+            f"已保存 {out.name}/{name}  "
+            f"({p.stat().st_size/1024:.0f} KB)")
+
+    # ------------------------------------------------------------ 退出
+    def shutdown(self) -> None:
+        """关窗口时务必停掉采样线程，否则进程会挂着。"""
+        self._timer.stop()
+        try:
+            if self.live:
+                self.live.close()
+        except Exception:
+            pass

@@ -1,0 +1,64 @@
+# ============================================================
+# 本项目的 .gitignore
+#
+# 核心原则：**不把任何个人驾驶数据、构建产物、本机环境带进仓库**。
+# 下面每一项都是实际踩过或明确要避免的：
+# ============================================================
+
+# ---------- 私人数据（最重要）----------
+# data/ 是驾驶遥测 json（144 MB），含赛道/车辆/圈速/时间戳
+data/
+# records/ 是跨会话最快圈记录（个人成绩）
+records/
+# exports/ 是导出的 PNG / CSV（画面里带个人成绩）
+exports/
+# shots/ 是测试截图（同样带成绩与时间戳）
+shots/
+# probes/ 是遥测接口探查产物
+probes/
+
+# ---------- 构建产物 ----------
+dist/
+build/
+*.spec.bak
+# PyInstaller 的中间目录名可能不同，统一按前缀挡
+dist.*/
+build.*/
+
+# ---------- Python ----------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+env/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ---------- 编辑器 / 系统 ----------
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---------- 临时文件 ----------
+# 开发时用的探测脚本与临时截图（约定以 _ 开头）
+_*.py
+_*.png
+_*.txt
+*_check.txt
+build_log.txt
+
+# ---------- 本地配置 ----------
+# 如有人需要固定 AC 路径，用环境变量 AC_ROOT，不要提交本地配置
+.env
+local_settings.py
+# 根目录的开发截图（含个人成绩）一并忽略
+shot_*.png
