@@ -8,9 +8,31 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+__version__ = "1.0.1"
+
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+
+def _version() -> None:
+    """打印版本信息（`--version`）。"""
+    print(f"AC 遥测分析 {__version__}")
+    print(f"Python {sys.version.split()[0]}")
+    try:
+        import PySide6
+        import pyqtgraph
+        import numpy
+        print(f"PySide6 {PySide6.__version__}  "
+              f"pyqtgraph {pyqtgraph.__version__}  numpy {numpy.__version__}")
+    except Exception as e:
+        print(f"依赖检查失败: {e}")
+    try:
+        from core.track_map import ac_root
+        r = ac_root()
+        print(f"Assetto Corsa: {r if r else '未找到（地图/AI 线功能将禁用）'}")
+    except Exception:
+        pass
 
 
 def selftest() -> int:
@@ -137,6 +159,9 @@ def selftest() -> int:
 
 
 def main() -> None:
+    if "--version" in sys.argv or "-V" in sys.argv:
+        _version()
+        raise SystemExit(0)
     if "--selftest" in sys.argv:
         raise SystemExit(selftest())
     from ui.qt_mainwindow import main as run

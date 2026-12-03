@@ -58,10 +58,17 @@ def _kill_running_exe() -> int:
 
 def main() -> int:
     with_data = "--no-data" not in sys.argv
+    # --release：打包用于公开发布。强制不带 data/，且不复制 records/
+    release = "--release" in sys.argv
+    if release:
+        with_data = False
 
     print("=" * 60)
     print("AC 遥测分析 —— 打包成 exe")
-    print(f"附带 data/ 目录: {'是' if with_data else '否'}")
+    if release:
+        print("模式: RELEASE（不含任何个人数据）")
+    else:
+        print(f"附带 data/ 目录: {'是' if with_data else '否'}")
     print("=" * 60)
 
     spec = ROOT / "ac_telemetry.spec"
@@ -123,15 +130,33 @@ def main() -> int:
         dst_data.mkdir(parents=True, exist_ok=True)
 
     # 历史最快记录也要一起带过去（用户已有成绩不该丢）
+    #
+    # ⚠ `--release` 模式**绝不复制 records/**：那是个人成绩。
+    # 发布包只留空目录，程序首次运行时自己建。
     src_rec = ROOT / "records"
     dst_rec = DIST / NAME / "records"
-    if src_rec.exists() and any(src_rec.iterdir()):
+    if not release and src_rec.exists() and any(src_rec.iterdir()):
         print(f"复制历史记录 -> {dst_rec.name}/")
         if dst_rec.exists():
             shutil.rmtree(dst_rec, ignore_errors=True)
         shutil.copytree(src_rec, dst_rec)
     else:
+        if dst_rec.exists():
+            shutil.rmtree(dst_rec, ignore_errors=True)
         dst_rec.mkdir(parents=True, exist_ok=True)
+        if release:
+            print("release 模式：不复制 records/（个人成绩）")
+
+    # release 模式下再确认一次：data/ 里不能有任何 json，records/ 必须为空
+    if release:
+        leak = list((DIST / NAME / "data").rglob("*.json")) + \
+               list((DIST / NAME / "records").rglob("*.json"))
+        if leak:
+            print(f"\n✗ 发布包里有 {len(leak)} 个数据文件，拒绝产出：")
+            for p in leak[:5]:
+                print(f"    {p.relative_to(DIST / NAME)}")
+            return 1
+        print("  ✓ 已确认无个人数据")
 
     total = dir_size(DIST / NAME)
     print(f"\n打包完成，耗时 {time.time() - t0:.0f}s")
