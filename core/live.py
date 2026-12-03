@@ -158,6 +158,23 @@ class LiveSession:
         self.static = parse_static(raw)
         # 缓存原始字节：断开共享内存后保存数据时还要用它还原车辆/赛道
         self._static_hex = raw.hex()
+
+        # 连上瞬间游戏可能还在加载赛道，static 只写了一半（track 为空）。
+        # 短暂等待并重读几次，避免整个会话都用一份残缺的 static
+        # （否则保存出来的目录会是 unknown_unknown）。
+        for _ in range(10):
+            if self.static.track and self.static.carModel:
+                break
+            time.sleep(0.2)
+            try:
+                raw2 = self._shm["static"].read(SIZES["static"])
+            except Exception:
+                break
+            st2 = parse_static(raw2)
+            if st2.track or st2.carModel:
+                self.static = st2
+                self._static_hex = raw2.hex()
+
         self.t0 = time.time()
         self.error = ""
         self.running = True
@@ -300,15 +317,10 @@ class LiveSession:
             todo = self._pending_save[:max_items]
             del self._pending_save[:max_items]
 
-        # 单圈文件也要带 static，回放才能识别车与赛道
-        static_hex = ""
-        try:
-            if "static" in self._shm:
-                static_hex = self._shm["static"].read(SIZES["static"]).hex()
-        except Exception:
-            static_hex = ""
-        if not static_hex:
-            static_hex = self._static_hex
+        # 单圈文件也要带 static，回放才能识别车与赛道。
+        # 先刷新一次：连接时的 static 快照可能不完整（见 _refresh_static）
+        self._refresh_static()
+        static_hex = self._static_hex
 
         self.auto_save_dir.mkdir(parents=True, exist_ok=True)
         for lap in todo:
@@ -379,24 +391,57 @@ class LiveSession:
             s.warnings.append(f"实时采集：{len(laps)} 个完整圈")
         return s
 
+    def _refresh_static(self) -> None:
+        """
+        重新从共享内存读 static，并更新 self.static / self._static_hex。
+
+        **为什么需要这个**：`connect()` 时刻的 static 可能是不完整的。
+        实测（2026-12-03）：采集存出的文件落到 `data/unknown_unknown/`，
+        说明保存时 `static.track` 和 `static.carModel` 都是空串，
+        但文件里的 `static_hex` 本身完好 —— 重新解析就能读出
+        `ks_silverstone` / `cim_2008_ferrari`。
+
+        原因是时序：连上共享内存的那一刻游戏可能还在加载赛道，
+        static 块只写了一半（字符串字段还是 0）。之后游戏写完了，
+        但 `self.static` 一直是连接时那份残缺快照，再也没更新过。
+
+        所以：**每次保存前都重读一次**，拿到的一定是最终值。
+        共享内存已经关闭时退回缓存，不会变差。
+        """
+        raw = None
+        try:
+            if "static" in self._shm:
+                raw = self._shm["static"].read(SIZES["static"])
+        except Exception:
+            raw = None
+
+        if raw is None:
+            # 断开状态：用缓存的字节重新解析一遍（缓存本身可能是好的）
+            if self._static_hex:
+                try:
+                    raw = bytes.fromhex(self._static_hex)
+                except ValueError:
+                    raw = None
+
+        if raw:
+            fresh = parse_static(raw)
+            # 只在新的更完整时才覆盖：避免把已读到的有效值改成空
+            if fresh.track or fresh.carModel:
+                self.static = fresh
+            self._static_hex = raw.hex()
+
     def save(self, path: str | Path) -> Path:
         """保存成与 record 脚本完全兼容的 json，之后可当回放打开。"""
         path = Path(path)
+        # 保存前刷新 static：连接时的快照可能不完整（见 _refresh_static）
+        self._refresh_static()
         with self._lock:
             frames = list(self.frames)
             st = self.static
         if not frames or st is None:
             raise LiveError(0, "没有数据可保存")
 
-        static_hex = ""
-        try:
-            if "static" in self._shm:
-                static_hex = self._shm["static"].read(SIZES["static"]).hex()
-        except Exception:
-            static_hex = ""
-        # 断开后再保存会读不到共享内存，退回连接时缓存的原始字节
-        if not static_hex:
-            static_hex = self._static_hex
+        static_hex = self._static_hex
 
         _write_rec(path, frames, static_hex, self.sample_hz)
         return path

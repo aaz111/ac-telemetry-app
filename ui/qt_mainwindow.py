@@ -404,6 +404,39 @@ class App(QMainWindow):
             self.lbl_hint.setText("")
 
     # ------------------------------------------------------------ 数据
+    @staticmethod
+    def _label_from_static(path: Path) -> str:
+        """
+        从 json 的 static_hex 反查「赛道 / 车辆」，用于下拉显示名。
+
+        用途：老版本可能把文件存到了 `data/unknown_unknown/`（连接时
+        static 不完整导致），这类文件其实内部 static 是好的。显示名
+        带上真实赛道车辆，用户一眼就能认出来。
+
+        只读前 64 KB 做启发（static_hex 在文件头部附近），失败返回空串。
+        """
+        try:
+            import json as _json
+            with path.open("r", encoding="utf-8", errors="ignore") as f:
+                head = f.read(200_000)
+            # static_hex 可能很长，直接解析整个头部的 json 片段不可靠，
+            # 用正则抠出 static_hex 的值
+            import re
+            m = re.search(r'"static_hex"\s*:\s*"([0-9a-fA-F]+)"', head)
+            if not m:
+                return ""
+            from core.structures import parse_static
+            st = parse_static(bytes.fromhex(m.group(1)))
+            if not (st.track or st.carModel):
+                return ""
+            cfg = (st.trackConfiguration or "").strip()
+            name = st.track or "?"
+            if cfg:
+                name = f"{name}/{cfg}"
+            return f"{name}|{st.carModel or '?'} · {path.name}"
+        except Exception:
+            return ""
+
     def _scan_files(self) -> list[tuple[str, Path]]:
         """
         递归扫描 data/，返回 [(显示名, 路径)]。
@@ -421,10 +454,20 @@ class App(QMainWindow):
                 continue
             for f in sorted(sub.rglob("*.json")):
                 rel = f.relative_to(DATA_DIR)
+                # unknown_unknown 是旧版 bug 的产物（连接时 static 不完整）。
+                # 从文件自身 static 反查真实赛道车辆，给出可读的显示名。
+                if sub.name == "unknown_unknown":
+                    real = self._label_from_static(f)
+                    if real:
+                        out.append((real, f))
+                        continue
                 out.append((f"{sub.name} / {rel.name}", f))
         # data 根目录下的（兼容老结构）
         for f in sorted(DATA_DIR.glob("*.json")):
-            out.append((f.name, f))
+            # 用文件自带的 static 反查赛道/车辆，显示名带真实信息 ——
+            # 否则根目录下的文件在下拉里只有时间戳，分不清是哪条赛道
+            label = self._label_from_static(f)
+            out.append((label or f.name, f))
 
         cur = self._cur_path
         self.cmb_file.blockSignals(True)

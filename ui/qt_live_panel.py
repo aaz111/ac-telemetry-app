@@ -42,6 +42,12 @@ def group_dir(static) -> Path:
 
     数据目录从 2026-12-02 起按 <赛道>_<车辆>/ 分组，实时保存也要遵守，
     否则新采的文件全堆在 data/ 根目录，下拉列表又乱回去。
+
+    ⚠ static 不完整时**不能**静默生成 `unknown_unknown/`。
+    2026-12-03 实测：连上游戏那一刻赛道还在加载，static 的 track 是空串，
+    保存出来落到 `data/unknown_unknown/`，用户看到的是"数据无法识别"。
+    现在退回 `data/` 根目录 —— 至少回放模式的扫描能扫到，
+    而且不会用一个假名字污染目录结构。
     """
     import re
 
@@ -52,12 +58,18 @@ def group_dir(static) -> Path:
 
     if static is None:
         return DATA_DIR
-    track = safe(static.track)
+    track = (static.track or "").strip()
+    car = (static.carModel or "").strip()
+    # 任一侧缺失就不分组：宁可放根目录，也不要冒出 unknown_unknown
+    if not track or not car:
+        return DATA_DIR
     cfg = safe(getattr(static, "trackConfiguration", "") or "")
     if cfg and cfg != "unknown":
         cfg = cfg[len("layout_"):] if cfg.startswith("layout_") else cfg
-        track = f"{track}_{cfg}"
-    return DATA_DIR / f"{track}_{safe(static.carModel)}"
+        track = f"{safe(track)}_{cfg}"
+    else:
+        track = safe(track)
+    return DATA_DIR / f"{track}_{safe(car)}"
 
 DASH = Qt.DashLine
 
