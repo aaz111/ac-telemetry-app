@@ -21,6 +21,13 @@ datas = []
 # pyqtgraph 的 colormap 数据（turbo.csv 等）
 datas += collect_data_files("pyqtgraph")
 
+# 应用图标（运行时用 QIcon 设窗口/任务栏图标）。
+# PyInstaller 的 EXE(icon=...) 只改 **exe 文件本身**的图标，
+# 程序跑起来后任务栏显示的图标要由代码 QApplication.setWindowIcon()
+# 指定 —— 所以图标文件必须作为 datas 打进包里，运行时用
+# session.resource_path("assets/app.ico") 定位。
+datas += [("assets/app.ico", "assets")]
+
 # 把 data/ 下的遥测 json 一起打进去，exe 开箱即用。
 # 注意：data/ 会被放在 exe 同级目录（见 build_exe.py 的拷贝步骤），
 # 这里不打进去 —— 因为程序是往 exe 同级的 data/ 读写，
@@ -116,7 +123,8 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=None,
+    # 应用图标（assets/app.ico，由 make_icon.py 生成，含 16~256 共 7 个尺寸）
+    icon="assets/app.ico",
 )
 
 coll = COLLECT(

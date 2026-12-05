@@ -138,6 +138,7 @@ class LiveSession:
         self._cur_lap_frames: list[Frame] = []
         self._lap_no = 0
         self._prev_ncp = 0.0
+        self._prev_cl = -1          # 上一帧 completedLaps（-1 = 未初始化）
         self._prev_x = 0.0
         self._prev_z = 0.0
         self._cur_lap_start_t = 0.0
@@ -185,6 +186,7 @@ class LiveSession:
             self._cur_lap_frames = []
             self._lap_no = 0
             self._prev_ncp = 0.0
+            self._prev_cl = -1
             self._prev_x = 0.0
             self._prev_z = 0.0
             self._total_frames = 0
@@ -248,6 +250,11 @@ class LiveSession:
                 tyresTempI=p.tyreTempI, tyresTempM=p.tyreTempM,
                 tyresTempO=p.tyreTempO, tyresWear=p.tyreWear,
                 brakeTemp=p.brakeTemp,
+                # 分段（原来实时采集漏了这两个字段，所有实时存档 sector 全是 0，
+                # 回放只能按 ncp 边界估算 —— 见 HANDOVER 6.16）
+                sector=g.currentSectorIndex, lastSectorMs=g.lastSectorTime,
+                # 游戏内计时：圈边界的权威来源
+                completedLaps=g.completedLaps, lastLapMs=g.iLastTime,
             )
 
             with self._lock:
@@ -260,28 +267,89 @@ class LiveSession:
 
     # ------------------------------------------------------------ 切圈
     def _update_laps(self, f: Frame, g) -> None:
-        """边跑边切圈。判据与回放一致：ncp 从 >0.9 掉到 <0.1 且坐标没跳远。"""
+        """
+        边跑边切圈。
+
+        **首选游戏内计时 `completedLaps`**（2026-12-04 晚修）
+        -----------------------------------------------------
+        原来只认 ncp 回绕（>0.9 掉到 <0.1），在**起终点不重合**的赛道上
+        完全切错。实测纽北 touristenfahrten（21 圈实测数据）：
+
+            帧8628->8629  cl 0->1  t=309.901->309.942  ncp=0.869
+            帧10210->10211              t=362.638       ncp 1->0（回绕）
+
+        游戏终点线在 **ncp 0.869**，而 ncp 回绕在 52.7 秒之后 —— 按 ncp
+        切出来的圈速 340.357s，而游戏报的圈速是 308.581s，差 32 秒。
+        这个布局中间还强制经过维修区，ncp 几何和实际计时路径不是一回事。
+
+        所以：`completedLaps` 一变就切圈（权威），ncp 回绕只在
+        **没有游戏计时信号**时兜底（老数据 / 某些 MOD 不写该字段）。
+        """
         if not self._cur_lap_frames:
             self._cur_lap_start_t = f.t
 
-        # 真回绕判断
-        wrapped = False
-        if self._prev_ncp > 0.9 and f.ncp < 0.1:
-            gap = math.sqrt((f.x - self._prev_x) ** 2 +
-                            (f.y - getattr(self, "_prev_y", f.y)) ** 2 +
-                            (f.z - self._prev_z) ** 2)
-            if gap < 50:
-                wrapped = True
+        # ① 游戏计时：completedLaps 递增 = 刚跨过终点线
+        cl_wrapped = (self._prev_cl >= 0 and f.completedLaps >= 0
+                      and f.completedLaps > self._prev_cl)
 
-        if wrapped and len(self._cur_lap_frames) > 10:
+        # ② ncp 回绕（兜底，且仅在没有游戏计时时才用）
+        ncp_wrapped = False
+        if not cl_wrapped and self._prev_cl < 0:
+            if self._prev_ncp > 0.9 and f.ncp < 0.1:
+                gap = math.sqrt((f.x - self._prev_x) ** 2 +
+                                (f.y - getattr(self, "_prev_y", f.y)) ** 2 +
+                                (f.z - self._prev_z) ** 2)
+                if gap < 50:
+                    ncp_wrapped = True
+
+        if (cl_wrapped or ncp_wrapped) and len(self._cur_lap_frames) > 10:
             self._lap_no += 1
             lap_frames = self._cur_lap_frames
-            lap_frames.append(f)          # 边界的这一帧算上一圈结束
+            # **边界帧不共享**（2026-12-04 修）：原来 `lap_frames.append(f)`
+            # 让同一个 Frame 对象同时属于上一圈和下一圈，导致
+            #   sum(lap.n_samples) = 总帧数 + 圈数 - 1
+            # 保存时按 id() 去重所以文件帧数是对的，但 rec["laps"] 记的
+            # n_samples 加和比总帧数多 1，回读时 `_laps_from_rec()` 判定
+            # "帧数不符"→ 退回 `_split_laps()` → 首圈被误判成出场圈。
+            # 现在边界帧 f 归下一圈（它是新一圈的第 0 帧），
+            # 上一圈的结束时刻用 f 的时间，但帧列表不含 f。
             dur = f.t - lap_frames[0].t
+            # ---- 圈速：以游戏计时为权威（2026-12-05 修）----
+            #
+            # ⚠ 用户实测：「实时采集里显示的圈速和保存后重新加载的不一样，
+            #    而且第一圈把前一个不完整圈的时间也算进去了」。
+            #
+            # 原因：`lap_frames` 从**采集开始的第一帧**就在累积。如果开采集
+            # 时车已经在赛道中段（前一圈没跑完 / 从维修区出来），那么第一次
+            # `completedLaps` 递增时，这段帧 = 「半截前圈 + 完整本圈」，
+            # `dur` 自然比真实圈速大得多。而旧代码只有在
+            # `|dur - rep|/dur <= 10%` 时才采用游戏值 —— 差得越多越不采用，
+            # 正好把这种情况挡在外面，于是偏大的 dur 被当成圈速，
+            # 还因为 `valid = dur > 5` 成了有效圈、抢了「最快圈」。
+            # 保存后 `load_session` 按 `completedLaps` 重新切并走
+            # `_build_laps(closed=True)`，得到的是正确的游戏值 —— 两边不一致。
+            #
+            # 修法：**只要这一圈确实以跨线结束（cl 递增才进来），
+            # 游戏圈速就是权威值，直接采用**。`dur` 只作兜底（老数据 /
+            # 某些 MOD 不写 `iLastTime`）。
+            # 这与 HANDOVER 6.42② 的"不能无条件覆盖"不冲突：那条说的是
+            # **回放的残段**（未跨线），而这里进来的前提就是跨了线；
+            # 6.42① 也确认 cl 递增那一帧的 `lastLapMs` 已是本圈圈速。
+            rep = f.lastLapMs if f.lastLapMs > 0 else 0
+            use = dur
+            pure = True
+            if rep > 0:
+                use = rep / 1000.0
+                # 帧段是否"只含本圈"：采集起点落在本圈中间时，dur 会明显
+                # 大于游戏圈速。20% 容差有实测依据 —— 起终点不重合的赛道
+                # （纽北 touristenfahrten）dur 本来就比游戏圈速长 10~12%
+                # （不计时路段，见 HANDOVER 6.43），不会被这条误伤。
+                if dur > 0 and abs(dur - use) / use > 0.20:
+                    pure = False
             lap = Lap(index=self._lap_no,
                       start_frame=0, end_frame=len(lap_frames) - 1,
-                      lap_time_s=dur, frames=lap_frames,
-                      valid=(dur > 5))
+                      lap_time_s=use, reported_ms=rep, frames=lap_frames,
+                      valid=(dur > 5 and pure))
             for fr in lap_frames:
                 fr.lap = self._lap_no
             self.laps.append(lap)
@@ -289,8 +357,18 @@ class LiveSession:
 
             # 逐圈自动存档：只标记待存，实际写盘交给 GUI 线程，
             # 避免在采样线程里做磁盘 IO 导致丢帧。
-            if self.auto_save_dir is not None and lap.valid:
-                self._pending_save.append(lap)
+            #
+            # **只排有效圈**（2026-12-04 改）：原来只要 lap.valid 就存，
+            # 结果不完整圈（出场圈、中断圈）也落盘，回放列表里一堆废数据。
+            # 现在两道判据见 lap_is_savable()。注意采样线程里 static 可能
+            # 还是残缺的，赛道长度读不到 —— flush_auto_save() 落盘前会
+            # 再刷新 static 并**重新判一次**，采样线程这层只是先粗筛。
+            if self.auto_save_dir is not None:
+                ok, why = self.lap_is_savable(lap)
+                if ok:
+                    self._pending_save.append(lap)
+                else:
+                    self.last_save_msg = f"圈{lap.index} 跳过存档：{why}"
 
         f.lap = self._lap_no + 1
         self._cur_lap_frames.append(f)
@@ -299,6 +377,38 @@ class LiveSession:
         self._prev_x = f.x
         self._prev_y = f.y
         self._prev_z = f.z
+        self._prev_cl = f.completedLaps
+
+    # ------------------------------------------------------------ 保存
+    def track_length(self) -> float:
+        """赛道长度（米），拿不到返回 0。用于完整性校验。"""
+        st = self.static
+        return float(getattr(st, "trackSplineLength", 0.0) or 0.0) if st else 0.0
+
+    def lap_is_savable(self, lap: Lap) -> tuple[bool, str]:
+        """
+        这一圈该不该落盘。返回 (是否保存, 原因)。
+
+        **判据（2026-12-04 起）**：必须是有效圈 ——
+          ① `lap.valid`：游戏/切圈逻辑认为跑完了（时长 > 5 s）
+          ② `lap.integrity(track_length)` 通过：不是瞬移/暂停/重载造成的假圈
+
+        ② 是必须的：`Lap.valid` 只反映"游戏认为这圈有效"，**抓不到瞬移假圈**。
+        实测踩到过 melbourne 一份 40.376 s / 5241 m 的残圈（平均 467 km/h），
+        `meta.valid` 却是 true，直接污染了历史最快记录（见 HANDOVER 6.19）。
+        单圈存档里再写一次 `meta.valid` 也是同样的坑，所以这里统一拦。
+
+        **注意**：实时采集时 `static` 可能是连接瞬间的残缺快照，赛道长度读不到。
+        那时 `integrity()` 只剩 ncp 覆盖率一条判据 —— 仍能拦掉"只跑了半圈"
+        和"进度没走完"的圈，但拦不住瞬移。`flush_auto_save()` 会先刷新
+        static 再判，所以正常路径拿得到长度。
+        """
+        if not lap.valid:
+            return False, "无效圈"
+        bad = lap.integrity(self.track_length())
+        if bad:
+            return False, f"数据异常（{bad}）"
+        return True, ""
 
     # ------------------------------------------------------------ 自动存档
     def flush_auto_save(self, max_items: int = 3) -> list[Path]:
@@ -307,6 +417,11 @@ class LiveSession:
 
         每个文件命名 live_<时间戳>_lap<圈号>_<圈速>.json，
         可以直接用回放模式打开。
+
+        **落盘前重新判一次**（2026-12-04）：采样线程入队时 static 可能还是
+        残缺的，`track_length()` 读到 0，完整性校验只剩 ncp 一条判据。
+        这里先 `_refresh_static()` 拿到真实赛道长度，再用完整判据复核；
+        不合格的圈直接丢弃并记录原因，不写盘。
         """
         if self.auto_save_dir is None:
             return []
@@ -324,6 +439,10 @@ class LiveSession:
 
         self.auto_save_dir.mkdir(parents=True, exist_ok=True)
         for lap in todo:
+            ok, why = self.lap_is_savable(lap)
+            if not ok:
+                self.last_save_msg = f"圈{lap.index} 跳过存档：{why}"
+                continue
             try:
                 p = _save_lap(lap, static_hex, self.sample_hz,
                               self.auto_save_dir)
@@ -350,6 +469,17 @@ class LiveSession:
         return out, laps, latest
 
     def current_lap_partial(self) -> Lap | None:
+        """
+        当前这一圈（未完成）的即时信息。
+
+        `lap_time_s` 用**帧时刻差**（墙钟滑过时间）。回放侧的完整圈用游戏
+        `iLastTime`，但正在跑的这圈游戏还没写值，只能自己计时 ——
+        这也是为什么它和最终圈速会差一点（游戏计时 vs 采样时钟）。
+
+        ⚠ 采集刚开始的残段（`_lap_no == 0` 且已跑很久）会显得"圈速很大"：
+        那是从**开采集那一刻**算起的，前面那段可能不是完整一圈。
+        界面上要标明，别让人以为跑出了慢圈（见 HANDOVER 6.56）。
+        """
         with self._lock:
             cur = list(self._cur_lap_frames)
         if len(cur) < 5:
@@ -431,19 +561,49 @@ class LiveSession:
             self._static_hex = raw.hex()
 
     def save(self, path: str | Path) -> Path:
-        """保存成与 record 脚本完全兼容的 json，之后可当回放打开。"""
+        """
+        保存成与 record 脚本完全兼容的 json，之后可当回放打开。
+
+        **只保存有效圈**（2026-12-04 改）：原来的做法是整段 session 的
+        全部帧原样落盘，包含出场圈、中断圈、瞬移残圈。回放打开后
+        列表里一堆"不完整"，还得靠 `integrity()` 二次过滤。
+
+        现在按圈裁剪：只保留通过 `lap_is_savable()` 的圈（valid + 完整性），
+        并且**保留这些圈之间的帧**（不重排时间戳，保持原始采样顺序）。
+
+        边界情况：
+          - **一个有效圈都没有** → 抛 LiveError，不产出垃圾文件。
+          - 有效圈不连续（中间夹着无效圈）→ 无效圈那段的帧丢掉，
+            有效圈之间的时间戳会出现跳变。这是有意的：那些帧本来就不该进分析。
+          - 结尾正在跑的那一圈永远没"完成"，所以不会被保存 —— 这是
+            "只记有效圈"的必然结果，不是 bug。
+        """
         path = Path(path)
         # 保存前刷新 static：连接时的快照可能不完整（见 _refresh_static）
         self._refresh_static()
         with self._lock:
             frames = list(self.frames)
+            laps = list(self.laps)
             st = self.static
         if not frames or st is None:
             raise LiveError(0, "没有数据可保存")
 
-        static_hex = self._static_hex
+        keep = [l for l in laps if self.lap_is_savable(l)[0]]
+        if not keep:
+            raise LiveError(0, "没有有效圈可保存")
 
-        _write_rec(path, frames, static_hex, self.sample_hz)
+        # 按圈取帧：保持原始顺序与时间戳，只保留有效圈覆盖的帧
+        keep_ids = set()
+        for l in keep:
+            for f in l.frames:
+                keep_ids.add(id(f))
+        sel = [f for f in frames if id(f) in keep_ids]
+        if not sel:
+            raise LiveError(0, "没有有效圈可保存")
+
+        static_hex = self._static_hex
+        _write_rec(path, sel, static_hex, self.sample_hz,
+                   kept_laps=keep, dropped=len(laps) - len(keep))
         return path
 
 
@@ -473,6 +633,9 @@ def _frames_to_parsed(frames: list[Frame]) -> dict:
         "penalty": [round(f.penalty, 3) for f in frames],
         "sector": [f.sector for f in frames],
         "lastSectorMs": [f.lastSectorMs for f in frames],
+        # 游戏内计时（圈边界的权威来源，见 session.Frame 的说明）
+        "completedLaps": [f.completedLaps for f in frames],
+        "lastLapMs": [f.lastLapMs for f in frames],
         "accGx": [round(f.accGx, 4) for f in frames],
         "accGy": [round(f.accGy, 4) for f in frames],
         "accGz": [round(f.accGz, 4) for f in frames],
@@ -487,7 +650,8 @@ def _frames_to_parsed(frames: list[Frame]) -> dict:
 
 
 def _write_rec(path: Path, frames: list[Frame], static_hex: str,
-               rate_hz: float) -> None:
+               rate_hz: float, kept_laps: list[Lap] | None = None,
+               dropped: int = 0) -> None:
     rec = {
         "duration_s": (frames[-1].t - frames[0].t) if frames else 0.0,
         "rate_hz": rate_hz,
@@ -498,6 +662,17 @@ def _write_rec(path: Path, frames: list[Frame], static_hex: str,
         "timestamps": [round(f.t, 4) for f in frames],
         "parsed": _frames_to_parsed(frames),
     }
+    # 只存有效圈时，把圈清单也写进去 —— 否则回放要靠重新切圈，
+    # 而裁剪过的帧序列里无效圈已经没了，切出来的圈号会和采集时不一致。
+    if kept_laps is not None:
+        rec["laps"] = [
+            {"index": l.index,
+             "lap_time_s": round(l.lap_time_s, 3),
+             "frames": l.n_samples,
+             "valid": bool(l.valid)}
+            for l in kept_laps
+        ]
+        rec["dropped_laps"] = dropped
     path.write_text(json.dumps(rec), encoding="utf-8")
 
 

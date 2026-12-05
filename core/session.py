@@ -62,6 +62,19 @@ class Frame:
     brakeTemp: tuple[float, ...] = ()
     # 派生
     accel: float = 0.0      # 纵向加速度 m/s^2（由速度微分）
+    # 游戏内计时（graphics.completedLaps / iLastTime）
+    #
+    # **这是圈边界的权威来源**（2026-12-04 接入）。为什么必须用它：
+    # 纽北 touristenfahrten 这类布局**起终点不重合**，且中间强制经过
+    # 维修区（实测占 4.4% 帧，位于 ncp 0.92~0.94）。AI 中心线不经过
+    # 那段维修区，所以拿 AI 线首尾距离（1.5 m）判"闭环"是错的；
+    # 而 ncp 恰好是游戏按自身 spline 算的，回绕处看着正常，
+    # 实际圈速却要靠游戏计时才对。
+    #
+    # completedLaps：游戏认定的已完成圈数（含从 0 开始的递增）
+    # lastLapMs  ：游戏报告的【上一圈】圈速，毫秒（iLastTime）
+    completedLaps: int = -1
+    lastLapMs: int = 0
 
 
 @dataclass
@@ -119,10 +132,40 @@ class Lap:
         判据只用"整圈层面"的量，不用单帧位移：
         30Hz 采样有抖动，正常圈也会出现 2~7 m 的单帧跳变
         （实测 monza 正常圈就有 7 m / 33ms），拿单帧判会误杀。
+
+        **有游戏圈速时以游戏计时优先**（2026-12-04 加）
+        -------------------------------------------------
+        纽北 touristenfahrten 这类布局**起终点不重合**、且中间强制经过
+        维修区。这种赛道上 ncp 覆盖率、里程与"赛道长度"的对应关系都
+        不可靠（赛道长度是按 ideal line 量的，而实际跑的是含维修区的
+        另一条路径）。只要本圈有游戏报告的圈速（`reported_ms`/`lastLapMs`）
+        且它与实测段时长吻合，就认为数据完整 —— 这是游戏自己计时的结论，
+        比任何几何推断都可靠。
+
+        几何判据（ncp/里程/速度）只在**没有游戏圈速**时才用，
+        用来拦老存档里的瞬移假圈。
         """
         fs = self.frames
         if len(fs) < 10:
             return "帧数太少"
+
+        # ⓿ 有游戏圈速：与实测段时长吻合即视为完整
+        #
+        # **只认 `self.reported_ms`，不要在这里再扫 `f.lastLapMs`** ——
+        # 残段（只跑了半圈就断掉）的帧里仍残留着上一圈的圈速值，
+        # 扫出来会把它误判成完整。
+        #
+        # 容差取 20%：起终点不重合的赛道上，实测 wall-clock 时长天然
+        # 比游戏圈速长很多（纽北 touristenfahrten 实测差 10.5~10.8%，
+        # 因为起点到终点之间那段路不计时）。20% 只是兜底护栏，
+        # 真正的完整性判定由 `_build_laps` 的 `closed` 标志负责。
+        if self.reported_ms > 0 and self.lap_time_s > 0:
+            reported = self.reported_ms / 1000.0
+            rel = abs(self.lap_time_s - reported) / reported
+            if rel <= 0.20:
+                return ""
+            return (f"段时长 {self.lap_time_s:.1f}s 与游戏圈速 "
+                    f"{reported:.1f}s 差 {rel*100:.0f}%")
 
         # ① ncp 覆盖率：一整圈应该走完 0..1
         ncp_vals = [f.ncp for f in fs]
@@ -134,12 +177,26 @@ class Lap:
             return ""
 
         # ② 实际行驶里程：走完一圈应接近赛道长度
-        #    （逐帧位移累加，抖动会略微高估，所以阈值放宽到 85%）
+        #    （逐帧位移累加，抖动会略微高估，所以下界放宽到 85%）
         d = 0.0
         for a, b in zip(fs, fs[1:]):
             d += math.sqrt((a.x - b.x) ** 2 + (a.z - b.z) ** 2)
         if d < track_length * 0.85:
             return f"实际行驶 {d:.0f} m / 赛道 {track_length:.0f} m"
+
+        # ②b 里程**明显超过**赛道长度 → 这一圈里混进了出场段/额外路段。
+        #
+        # 2026-12-04 加。实测 monza 首圈：从维修区出发跑到终点，
+        # ncp 覆盖 95.7%、里程 8952 m（赛道 5759 m，**155.5%**）、
+        # 7.8% 的帧在维修区。只看"里程够不够"会把它判成有效圈，
+        # 但它不是干净的一圈 —— 圈速 141.834s 比真正的圈速 85.366s
+        # 慢了 66 s，混进历史记录会污染数据。
+        #
+        # 上界取 115%：正常圈的抖动只会高估 1~2%（实测 monza 圈2
+        # 是 100.0%），跑出去再回来才可能多出几十个百分点。
+        if d > track_length * 1.15:
+            return (f"实际行驶 {d:.0f} m / 赛道 {track_length:.0f} m"
+                    f"（{d / track_length * 100:.0f}%，疑似含出场段）")
 
         # ③ 平均速度：超过 400 km/h 一定不是正常跑出来的
         if self.lap_time_s > 0:
@@ -221,7 +278,18 @@ def interp_at_progress(lap: "Lap", n_points: int = 600) -> dict[str, list[float]
         return np.where(use_left, v[left], v[idx])
 
     return {
-        "ncp": grid - np.floor(grid),          # 折回 0..1 供显示
+        # **进度轴的 X 必须归一化到 0..100，不能取模**
+        #
+        # `grid` 是**展开值**（`_unroll_ncp` 后可能从 0.9985 到 1.9985，
+        # 也可能从 1.9985 到 2.9985）。原来写 `grid - np.floor(grid)`，
+        # 每跨过一个整数就掉回 0，导致 X 序列**非单调**
+        # （0.9985 → 0.9999 → 0.0001 → ...）—— 曲线画成锯齿，
+        # 填充多边形的顶点乱连，界面上就是"色块填充错乱"（摩纳哥实测）。
+        #
+        # 正确做法：减去首值、除以跨度，线性映射到 0..1。
+        # 这样 X 一定单调递增，且首尾正好是 0 和 1。
+        "ncp": ((grid - grid[0]) /
+                max(1e-12, grid[-1] - grid[0])),
         "x": grid,
         "kmh": col(lambda f: f.kmh),
         "rpm": col(lambda f: f.rpm),
@@ -245,6 +313,9 @@ class Session:
     laps: list[Lap] = field(default_factory=list)
     rate_hz: float = 30.0
     duration_s: float = 0.0
+    # static 的原始字节（hex）。保存单圈文件时必须带上它，否则回放时
+    # 认不出赛道和车辆（见 6.6）。载入时从 rec["static_hex"] 填进来。
+    static_hex: str = ""
     # 诊断
     warnings: list[str] = field(default_factory=list)
 
@@ -409,7 +480,22 @@ _SECTOR_BOUNDS_DEFAULT = (1 / 3, 2 / 3)
 
 
 def _sectors_from_ncp(lap: "Lap", track: str = "") -> list[float]:
-    """老存档回退：按 ncp 边界把一圈切三段并累加时间。"""
+    """
+    老存档回退：按 ncp 边界把一圈切三段并累加时间。
+
+    **必须用展开后的 ncp**（2026-12-04 修，纽北实测）
+
+    一圈的 ncp 序列从任意位置开始，可能先涨到 1.0 再回绕到 0：
+
+        纽北 touristenfahrten：0.8692 → 1.0 → 0.0 → 0.8691
+
+    用**原始 ncp** 跟 `lo`/`hi` 比会错得很离谱：ncp<0.333 的那 3250 帧
+    其实是"圈尾之后 / 圈首之前"的部分，却被算进 S1 —— 实测 S1 得到
+    108.338s，而真实值应该是 118.130s（展开后 ncp 首次越过 1/3 的时刻）。
+
+    正确做法：`_unroll_ncp` 展开成单调序列、减去首值归零，**且把回绕
+    造成的多走一圈部分裁掉**（只保留 0..1）。再按 lo/hi 分段。
+    """
     fs = lap.frames
     if len(fs) < 30:
         return []
@@ -420,11 +506,16 @@ def _sectors_from_ncp(lap: "Lap", track: str = "") -> list[float]:
             lo, hi = bounds
             break
 
+    # 展开 + 归零 + 限制在 0..1（回绕时 ncp 会再多走一圈，裁掉尾部）
+    xs, _ = _unroll_ncp(fs)
+    base = xs[0]
     out = [0.0, 0.0, 0.0]
     prev_t = fs[0].t
     for i in range(1, len(fs)):
-        ncp = fs[i].ncp
-        seg = 0 if ncp < lo else (1 if ncp < hi else 2)
+        rel = xs[i] - base
+        if rel > 1.0:
+            rel = 1.0                 # 多走的部分算进最后一段
+        seg = 0 if rel < lo else (1 if rel < hi else 2)
         out[seg] += fs[i].t - prev_t
         prev_t = fs[i].t
     return out
@@ -450,6 +541,35 @@ def data_dir() -> Path:
     return d
 
 
+def resource_path(rel: str) -> Path:
+    """
+    找打包进程序的**只读资源**（图标等）的绝对路径。
+
+    与 `app_root()` 的区别：
+      - `app_root()` 是**可写数据**目录（data/、records/），打包后是
+        exe 所在目录 —— 用户往里放遥测文件。
+      - 本函数找的是 `datas` 里打进包里的资源，PyInstaller onedir 模式
+        把它们放在 `_internal/`，运行时路径在 `sys._MEIPASS`。
+
+    找不到时退回源码目录（开发态），再找不到返回传入路径本身
+    （调用方应自行判断 exists）。
+    """
+    p = Path(rel)
+    if p.is_absolute():
+        return p
+    base = getattr(sys, "_MEIPASS", None)
+    if base:
+        cand = Path(base) / p
+        if cand.exists():
+            return cand
+    if getattr(sys, "frozen", False):
+        cand = Path(sys.executable).resolve().parent / p
+        if cand.exists():
+            return cand
+    # 开发态：项目根
+    return Path(__file__).resolve().parent.parent / p
+
+
 # ------------------------------------------------------------------ 加载
 
 def load_session(path: str | Path) -> Session:
@@ -459,7 +579,8 @@ def load_session(path: str | Path) -> Session:
 
     st_raw = bytes.fromhex(rec["static_hex"]) if rec.get("static_hex") else b"\x00" * 700
     sess = Session(path=str(path), rate_hz=rec.get("rate_hz", 30.0),
-                   duration_s=rec.get("duration_s", 0.0))
+                   duration_s=rec.get("duration_s", 0.0),
+                   static_hex=rec.get("static_hex") or "")
     sess.static = parse_static(st_raw)
     # static 全 0 时车辆/赛道都读不出来，给出明确诊断而不是显示"(未知)"
     if not sess.static.carModel and not sess.static.track:
@@ -485,7 +606,23 @@ def load_session(path: str | Path) -> Session:
                 f.lap = lap.index
             sess.laps = [lap]
         else:
-            _split_laps(sess)
+            # **帧里有游戏计时就按它重新切**（2026-12-04 晚修）。
+            #
+            # 为什么不能无条件信 rec["laps"]：那份清单是采集时用当时的
+            # 切圈逻辑算出来的，旧版本只认 ncp 回绕 —— 在起终点不重合的
+            # 赛道上（纽北 touristenfahrten，终点线在 ncp 0.869）切出来
+            # 的圈速比游戏值差 32 秒。文件里存的 `laps` 是**旧结论**，
+            # 而帧里带着 `completedLaps` 原始记录，重算能得到正确结果。
+            #
+            # 只有当帧里没有游戏计时（老存档，全 -1）时，才用
+            # rec["laps"] —— 那时裁剪过的帧序列无法可靠重切。
+            has_cl = any(f.completedLaps >= 0 for f in sess.frames)
+            if has_cl:
+                _split_laps(sess)          # 内部优先走 completedLaps
+            elif rec.get("laps"):
+                _laps_from_rec(sess, rec["laps"])
+            else:
+                _split_laps(sess)
         return sess
 
     ph_raw = [bytes.fromhex(h) for h in rec["physics_hex"]]
@@ -513,6 +650,7 @@ def load_session(path: str | Path) -> Session:
             inPit=g.isInPit, inPitLane=g.isInPitLane,
             flag=g.flag, penalty=g.penaltyTime,
             sector=g.currentSectorIndex, lastSectorMs=g.lastSectorTime,
+            completedLaps=g.completedLaps, lastLapMs=g.iLastTime,
             accGx=p.accG[0], accGy=p.accG[1], accGz=p.accG[2],
             tyresPressure=p.wheelsPressure,
             tyresCoreTemp=p.tyreCoreTemperature,
@@ -562,6 +700,9 @@ def _load_from_parsed(sess: Session, rec: dict) -> None:
             inPit=int(g("inPit", i)), inPitLane=int(g("inPitLane", i)),
             flag=int(g("flag", i)), penalty=g("penalty", i),
             sector=int(g("sector", i)), lastSectorMs=int(g("lastSectorMs", i)),
+            # 游戏内计时：缺省 -1 表示"该文件没记录"（v1.0.4 及更早的存档）
+            completedLaps=int(g("completedLaps", i, -1)),
+            lastLapMs=int(g("lastLapMs", i, 0)),
             accGx=g("accGx", i), accGy=g("accGy", i), accGz=g("accGz", i),
             tyresPressure=tuple(g("tyresPressure", i, ())),
             tyresCoreTemp=tuple(g("tyresCoreTemp", i, ())),
@@ -578,11 +719,94 @@ def _load_from_parsed(sess: Session, rec: dict) -> None:
         sess.frames.append(f)
 
 
+def _laps_from_rec(sess: Session, rec_laps: list) -> None:
+    """
+    按文件里记录的圈清单还原圈次（只存有效圈的整段文件用）。
+
+    记录里只有每圈的帧数，没有 start/end 下标 —— 因为保存时已经把
+    无效圈的帧裁掉了，帧序列就是"有效圈依次拼接"。所以按帧数累加
+    还原边界即可。
+
+    兜底：累加结果与总帧数对不上（例如采集时 frames 被 max_frames
+    截断过）就退回 `_split_laps()`，并记一条诊断。
+    """
+    fs = sess.frames
+    total = len(fs)
+    need = sum(int(r.get("frames") or 0) for r in rec_laps)
+    # **容忍差 1**：v1.0.4 及更早的实时采集把边界帧同时算进相邻两圈
+    # （见 core/live.py `_update_laps` 的说明），所以旧文件里
+    # sum(n_samples) = 总帧数 + 圈数 - 1。差 1 是那个 bug 的痕迹，
+    # 不是数据损坏 —— 按帧数累加仍然能正确还原边界，只是每圈多算一帧。
+    # 差更多（例如 max_frames 截断过）才退回重新切圈。
+    if need <= 0 or abs(need - total) > 1:
+        sess.warnings.append(
+            f"文件记录的圈帧数合计 {need} 与总帧数 {total} 不符，"
+            "已改用重新切圈")
+        _split_laps(sess)
+        return
+
+    # 旧文件每圈多算 1 帧 → 从后往前累加时要把多出的那些扣掉，
+    # 否则最后一个圈会越界。做法：按比例修正到总帧数。
+    sizes = [max(0, int(r.get("frames") or 0)) for r in rec_laps]
+    if sum(sizes) != total and total > 0 and sum(sizes) > 0:
+        # 每圈多算 1 帧：从非末圈各扣 1，末圈用剩余帧数
+        excess = sum(sizes) - total
+        for k in range(len(sizes) - 1):
+            if excess <= 0:
+                break
+            if sizes[k] > 1:
+                sizes[k] -= 1
+                excess -= 1
+
+    laps: list[Lap] = []
+    pos = 0
+    for r, n in zip(rec_laps, sizes):
+        if n <= 0:
+            continue
+        n = min(n, total - pos)
+        if n <= 0:
+            break
+        idx = int(r.get("index") or len(laps) + 1)
+        seg = fs[pos:pos + n]
+        lap = Lap(index=idx, start_frame=pos, end_frame=pos + n - 1,
+                  lap_time_s=float(r.get("lap_time_s") or
+                                   (seg[-1].t - seg[0].t)),
+                  valid=bool(r.get("valid", True)),
+                  frames=seg)
+        for f in seg:
+            f.lap = idx
+        laps.append(lap)
+        pos += n
+    if not laps:
+        _split_laps(sess)
+        return
+    sess.laps = laps
+
+
 def _split_laps(sess: Session) -> None:
     """
     圈次分割。
 
+    **首选游戏内计时**（2026-12-04 起）
+    ----------------------------------
+    `graphics.completedLaps` 是游戏自己认定的"已完成圈数"。它一变，
+    就说明刚刚跨过终点线 —— 这是圈边界的**权威来源**，不依赖任何
+    几何假设。
+
+    为什么必须优先用它：纽北 touristenfahrten 这类布局**起终点不重合**，
+    中间还强制经过维修区（实测 4.4% 的帧在 pit，位于 ncp 0.92~0.94）。
+    这种布局上：
+      - `ai/fast_lane.ai` 不经过强制维修区段，首尾只差 1.5 m，
+        看着像闭环，拿它判几何是错的；
+      - ncp 是游戏按自身 spline 算的，回绕处看着也正常，
+        但它**不告诉你这一圈实际跑的是哪一段**。
+    只有 `completedLaps` 的跳变 + `iLastTime` 的游戏圈速才对得上。
+
     判据顺序：
+      1. `completedLaps` 递增 → 圈边界（权威）
+      2. 老存档没有该字段（全 -1）→ 退回 ncp 回绕判据（见下）
+
+    ncp 回绕判据（回退路径）：
       1. ncp 大幅回落（> 0.5）
       2. 且坐标确实跳回起点（距离 < 20 m，说明是同一位置）
          或 ncp 从 >0.9 落到 <0.1（真正的圈边界）
@@ -592,6 +816,58 @@ def _split_laps(sess: Session) -> None:
     n = len(fs)
     if n < 10:
         return
+
+    # ---------------------------------------------------------- ① 游戏计时
+    # 只有"真的有记录"才算（老存档全 -1，不能当成 0 递增）
+    cl = [f.completedLaps for f in fs]
+    if any(v >= 0 for v in cl):
+        bounds = [i + 1 for i in range(n - 1)
+                  if cl[i] >= 0 and cl[i + 1] >= 0 and cl[i + 1] > cl[i]]
+        if bounds:
+            # 终点线位置：**跨线前那一帧**的 ncp（不是跨线帧）。
+            #
+            # 实测摩纳哥（2026-12-04）：
+            #   帧2345 ncp=0.998488 cl=4  ← 跨线前
+            #   帧2346 ncp=0.998960 cl=5  ← 已跨线（ncp 也涨了）
+            #   帧2347 ncp=0.999973
+            #   帧2348 ncp=0.000515       ← 回绕
+            # 取跨线帧会得到 0.99896，比真实判定点高；取前一帧更准。
+            finish_ncp = [fs[i - 1].ncp for i in bounds]
+
+            # **末段是否已经到终点线**（2026-12-04 晚修）
+            #
+            # 场景：用户跑完最后一圈冲线的瞬间停止采集，末帧
+            # ncp=0.997838，终点线在 0.998488 —— 只差 0.00065。
+            # 车已经到线（甚至冲过去了），但 `completedLaps` 要**下一帧**
+            # 才 +1，那一帧没采到，于是末圈被判成"未跨终点线"丢掉。
+            #
+            # 严格来说这一圈确实少了最后一帧，但玩家看到的是"我冲线了"。
+            #
+            # 先算末段的 ncp 跨度：残段（只跑十几秒）跨度很小，
+            # 绝不能被判成"差一帧冲线"（monza 圈3 踩过）。
+            tail_frames = fs[bounds[-1]:]
+            span = -1.0
+            if tail_frames:
+                ns = [f.ncp for f in tail_frames]
+                span = max(ns) - min(ns)
+            # 末段里"最后一次到达终点线附近"的时刻，以及段末时刻。
+            # 用来区分"差一帧冲线"和"绕了整整一圈回到起点"。
+            last_near_t = -1.0
+            if tail_frames:
+                ln = min(finish_ncp)
+                tol_t = 8.0 / sess.track_length if sess.track_length > 100 \
+                    else 0.0025
+                for f in tail_frames:
+                    if f.ncp >= ln - tol_t:
+                        last_near_t = f.t
+            end_t = tail_frames[-1].t if tail_frames else -1.0
+            reached = _reached_finish_line(fs[-1].ncp, finish_ncp,
+                                           fs[-2].ncp if n >= 2 else -1.0,
+                                           sess.track_length, span,
+                                           last_near_t, end_t)
+            _laps_from_bounds(sess, bounds, finish_reached=reached)
+            return
+        # 有字段但一次都没跳变：可能还没跑完一圈
 
     boundaries: list[int] = []
     for i in range(n - 1):
@@ -609,13 +885,10 @@ def _split_laps(sess: Session) -> None:
                 f"坐标距 {gap:.1f}m），已忽略")
 
     if not boundaries:
-        # 没有完整圈，把全部帧当作一个"片段"（index=0）
-        lap = Lap(index=0, start_frame=0, end_frame=n - 1,
-                  lap_time_s=fs[-1].t - fs[0].t,
-                  frames=fs[:], valid=False)
-        for f in lap.frames:
-            f.lap = 0
-        sess.laps = [lap]
+        # 没有任何圈边界：整份数据当成一个片段，交给 _build_laps 判完整性
+        # （不能无条件判无效 —— 只采一圈就停时帧序列里没有"回绕"事件，
+        #  但这份数据本身可能就是完整一圈，见 HANDOVER 6.41③）
+        _build_laps(sess, [(0, n - 1)])
         return
 
     # 出场段（到第一个边界）
@@ -624,22 +897,246 @@ def _split_laps(sess: Session) -> None:
     for k in range(len(boundaries) - 1):
         segs.append((boundaries[k], boundaries[k + 1] - 1))
     segs.append((boundaries[-1], n - 1))
+    _build_laps(sess, segs)
 
+
+def _reached_finish_line(last_ncp: float, finish_ncps: list[float],
+                         last_prev_ncp: float = -1.0,
+                         track_length: float = 0.0,
+                         seg_ncp_span: float = -1.0,
+                         last_near_t: float = -1.0,
+                         end_t: float = -1.0,
+                         max_tail_s: float = 2.0) -> bool:
+    """
+    末段末帧是否已经到达终点线（只差下一帧的 `completedLaps` 更新）。
+
+    **为什么要这个**（2026-12-04 实测）
+    ----------------------------------
+    用户跑完最后一圈冲线的瞬间停止采集，末帧离终点线只差一个采样间隔：
+
+    | 赛道 | 终点线 ncp | 末帧 ncp | 差 |
+    |---|---|---|---|
+    | 纽北 touristenfahrten | 0.869133 | 0.869085 | 0.000015 |
+    | 摩纳哥 | 0.998488 | 0.997838 | **0.00065** |
+
+    车已经到线，只是 `completedLaps` 要下一帧才 +1，那帧没采到。
+
+    **容差按"米"换算，不能写死 ncp 差**
+    ---------------------------------
+    ncp 是归一化量，同样的 ncp 差在不同长度赛道上代表不同距离：
+
+    | 赛道 | 长度 | ncp 1e-3 |
+    |---|---|---|
+    | 摩纳哥 | 3267 m | 3.3 m |
+    | 纽北 | 20801 m | 20.8 m |
+
+    30 Hz、250 km/h 时每帧约 2.3 m。容差取 8 m 换算成 ncp 差。
+
+    **必须先排除"残段"**（这里踩了两次坑）
+    ------------------------------------
+    两种赛道形态的终点线位置完全不同：
+
+    | 形态 | 终点线 ncp | 例子 |
+    |---|---|---|
+    | 起终点不重合 | 0.869 这种中间值 | touristenfahrten |
+    | 起终点重合 | 跨线瞬间就回绕，≈0.0004 | monza、摩纳哥 |
+
+    形态②里 `line` 极小，`last_ncp >= line - tol` 几乎恒为真 ——
+    实测 monza 一个只跑 12.6 s、ncp 才到 0.1488 的残段因此被判"已到线"。
+
+    **所以先用 `seg_ncp_span` 卡一道**：末段必须真的跑完了一整圈
+    （ncp 跨度 ≥ 0.85）才可能是"差一帧冲线"。残段的跨度只有 0.15。
+    """
+    if not finish_ncps or last_ncp < 0:
+        return False
+    # 末段没跑完整圈 → 不可能是"差一帧到线"，直接否
+    if 0 <= seg_ncp_span < 0.85:
+        return False
+
+    line = min(finish_ncps)          # 取最早跨线时的位置，最保守
+
+    # 容差：约 8 m 的距离换算成 ncp（覆盖 1~2 帧的采样间隔）
+    if track_length > 100:
+        tol = 8.0 / track_length
+    else:
+        tol = 0.0025                 # 拿不到长度时按 2000~3000 m 赛道折中
+
+    # **末帧必须停在终点线附近**
+    #
+    # 反例（自检 `laps_by_gametime` 抓到）：合成数据末段 ncp 从 0.05
+    # 走一圈又回到 0.05，末帧 0.05 也满足 `>= line - tol`，被判成
+    # "已到线" —— 但游戏没认这一圈，确实没冲线。
+    #
+    # **不能靠 ncp 区分**：那种情况下末帧 ncp 恰好等于 line，
+    # 和真实场景（末帧贴线）在 ncp 上完全一样。差别在**时间**：
+    # 真实场景是"最后一次跨线之后只差一帧"，而合成数据是
+    # "绕了整整一圈才回到起点"—— 最后跨线点离段末只隔了几帧。
+    #
+    # 所以再加一条**时间判据**：末段里最后一次到达 line 附近的时刻，
+    # 距离段末不能超过 `max_tail_s` 秒（默认 2.0 s，约 60 帧 @30Hz，
+    # 足够覆盖"差一帧~差几十帧"的情况，又排除"绕整圈回到起点"）。
+    if last_near_t >= 0 and end_t >= 0:
+        if (end_t - last_near_t) > max_tail_s:
+            return False
+
+    return last_ncp >= line - tol
+
+
+def _laps_from_bounds(sess: Session, bounds: list[int], authoritative: str = "",
+                      finish_reached: bool = False) -> None:
+    """
+    按边界下标列表切圈（`bounds[i]` 是第 i+1 圈的起始帧）。
+
+    `bounds` 来自 `completedLaps` 递增，所以：
+      - 每段（除了最后一段）都是**以跨过终点线结束**的完整圈
+      - 最后一段是"当前正在跑、还没跨线"的残段
+
+    `finish_reached=True` 表示最后一帧其实已经到终点线了（只是那一帧的
+    `completedLaps` 没采到，见 `_reached_finish_line()`），此时末段
+    也按"跨线结束"处理。
+    """
+    fs = sess.frames
+    n = len(fs)
+    if not bounds or n < 10:
+        return
+    segs: list[tuple[int, int]] = []
+    segs.append((0, bounds[0] - 1))
+    for k in range(len(bounds) - 1):
+        segs.append((bounds[k], bounds[k + 1] - 1))
+    segs.append((bounds[-1], n - 1))
+    # 除最后一段外都是跨线结束的完整圈；末段看 finish_reached
+    closed = [True] * (len(segs) - 1) + [bool(finish_reached)]
+    _build_laps(sess, segs, closed=closed)
+
+
+def _build_laps(sess: Session, segs: list[tuple[int, int]],
+                closed: list[bool] | None = None) -> None:
+    """
+    由帧区间列表构造 Lap 对象，判定每段是否完整。
+
+    `closed[i]` 表示第 i 段是否**以跨过终点线结束**（即后面紧接一个
+    `completedLaps` 递增）。由 `_laps_from_bounds` 传入；走 ncp 回退
+    路径时为 None（那时没有权威的跨线信息）。
+
+    **有游戏计时时，`closed` 就是判据**（2026-12-04 晚改）
+    -------------------------------------------------------
+    只要这段是"跨线结束"的，它就是完整一圈，圈速直接用游戏报的值。
+    **不再用"段时长与游戏圈速差多少"来判** —— 这个差值在起终点不重合
+    的赛道上**必然存在且很大**：
+
+    纽北 touristenfahrten 实测（cim_2008_ferrari，3 圈）：
+
+    | 段 | 实测时长 | 游戏圈速 | 差 |
+    |---|---|---|---|
+    | 2 | 338.265 s | 301.620 s | +36.6 s（10.8%）|
+    | 3 | 335.731 s | 300.541 s | +35.2 s（10.5%）|
+
+    用户说明差值来源：**起点与终点之间那段路不计时**（图上红线那段），
+    维修区也只是其中一部分，还有更长一段在维修区外同样不计时。
+    所以实测 wall-clock 时长天然比游戏圈速长 30 多秒，这不是数据问题。
+
+    之前的 10% / 15% 阈值会把这些正确圈判成"段时长不符"，**必须去掉**。
+    残段的识别改由 `closed=False` 承担（残段没跨线，自然不 closed）。
+    """
+    fs = sess.frames
     laps: list[Lap] = []
     idx = 0
-    for (s, e) in segs:
+    for k, (s, e) in enumerate(segs):
         if e <= s:
             continue
         idx += 1
         dur = fs[e].t - fs[s].t
-        # 首段（出场圈尾）与末段（记录中断）都不完整
-        complete = (s != 0) and (e != n - 1)
-        lap = Lap(index=idx, start_frame=s, end_frame=e,
-                  lap_time_s=dur, frames=fs[s:e + 1],
-                  valid=complete and dur > 5)
-        for f in lap.frames:
+        seg_frames = fs[s:e + 1]
+        is_closed = bool(closed[k]) if closed and k < len(closed) else None
+        cand = Lap(index=idx, start_frame=s, end_frame=e,
+                   lap_time_s=dur, frames=seg_frames, valid=False)
+
+        # 游戏报告的圈速：取**本段最后一帧**的 iLastTime。
+        #
+        # 时序实测（monza_raw / touristenfahrten 两份一致）：
+        #   iLastTime 比 completedLaps 早一帧更新 —— 跨线那一帧
+        #   cl 还没变，但 lastLapMs 已经是刚跑完那圈的圈速。
+        # 所以段末帧的 lastLapMs 就是该圈圈速。
+        #
+        # **不能取段内 max**：段内非跨线处全是上一圈的值，取 max 会让
+        # 相邻两圈拿到同一个圈速（monza 踩过，两圈都变 95.877s）。
+        reported = 0
+        if seg_frames and seg_frames[-1].lastLapMs > 0:
+            reported = seg_frames[-1].lastLapMs
+
+        if is_closed is True:
+            # 权威结论：这段以跨线结束 → 是完整一圈。
+            #
+            # 但**仍要过里程上界**：从维修区出发跑到终点也"跨线"，可它
+            # 混进了出场段。实测 monza 圈1 里程 155%（赛道 5759m 跑了
+            # 8952m）、7.8% 帧在维修区 —— 圈速 95.877s 比真圈速
+            # 85.427s 慢 10 秒，混进历史记录会污染数据。
+            bad = None
+
+            # 判断 `lastLapMs` 是否属于本段。
+            #
+            # **不能用百分比容差**（2026-12-04 实测踩到）：`lastLapMs` 在
+            # 跨线那一刻才更新，所以段末帧的它要么是本圈圈速、要么是
+            # 上一圈的残留值。而残留值与实测时长本来就差 10~11%
+            # （运动计时不含起点到终点之间的路段），20% 容差完全兜不住：
+            #   圈3 实测 333.789s，残留值 298.006s（圈2 的），差 10.7%
+            #   → 被当成圈3 的圈速，圈3 显示 298.006s，与圈2 重复
+            #
+            # **正确判据：看本段内 `lastLapMs` 有没有变过。**
+            # 跨线帧会把它更新成新值，所以在段内出现过变化（且末值
+            # 不同于段首值）说明末值属于本圈；整段没变过 = 残留值。
+            #
+            # 注意**不能过滤 0**：圈1 的序列是 0,0,...,20000（段内从无到有
+            # 也是一次变化）。过滤掉 0 就只剩 [20000] 一个值，会被误判成
+            # "没变过"，圈1 就丢掉游戏圈速了（自检抓到）。
+            vals = [f.lastLapMs for f in seg_frames]
+            changed_in_seg = len(set(vals)) > 1
+            own = 0
+            if reported > 0 and changed_in_seg:
+                own = reported
+            if own > 0:
+                cand.reported_ms = own
+                cand.lap_time_s = own / 1000.0
+            # 没有属于本圈的游戏圈速时：保留实测时长，不写 reported_ms
+            # （否则界面会显示"本圈 X 秒，游戏圈速 Y 秒"的矛盾组合）
+
+            if dur <= 5:
+                bad = f"时长 {dur:.1f}s 太短"
+            else:
+                # 只查里程上界（下界由跨线保证），避免出场圈混进来
+                d = 0.0
+                for a, b2 in zip(seg_frames, seg_frames[1:]):
+                    d += math.sqrt((a.x - b2.x) ** 2 + (a.z - b2.z) ** 2)
+                tl = sess.track_length
+                if tl > 100 and d > tl * 1.15:
+                    bad = (f"实际行驶 {d:.0f} m / 赛道 {tl:.0f} m"
+                           f"（{d / tl * 100:.0f}%，疑似含出场段）")
+            cand.valid = bad is None
+            if bad:
+                sess.warnings.append(f"第{idx}段：{bad}")
+        elif is_closed is False:
+            # 明确知道这段没跨线（采集末尾正在跑的残段 / 起始的半圈）。
+            # **不写 reported_ms**：这段的段末帧 lastLapMs 是上一圈的
+            # 残留值，写进去会让界面显示错误的"游戏圈速"。
+            bad = cand.integrity(sess.track_length)
+            cand.valid = False
+            sess.warnings.append(
+                f"第{idx}段未跨终点线，判为不完整"
+                + (f"（{bad}）" if bad else ""))
+        else:
+            # 走 ncp 回退路径：没有跨线信息，只能靠几何 + 游戏圈速
+            if reported > 0:
+                cand.reported_ms = reported
+                if dur > 0 and abs(dur - reported / 1000.0) / max(0.1, dur) <= 0.15:
+                    cand.lap_time_s = reported / 1000.0
+            bad = cand.integrity(sess.track_length)
+            cand.valid = (not bad) and dur > 5
+            if not cand.valid and bad:
+                sess.warnings.append(f"第{idx}段判为不完整：{bad}")
+
+        for f in cand.frames:
             f.lap = idx
-        laps.append(lap)
+        laps.append(cand)
     sess.laps = laps
 
 

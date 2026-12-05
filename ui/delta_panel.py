@@ -19,8 +19,9 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from core.session import fmt_laptime, interp_at_progress
-from .qt_plots import (_PlotBox, _empty_hint, _hide_hint, _pen, _set_left_label,
-                       _style_plot)
+from .qt_plots import (_PlotBox, _empty_hint, _hide_hint, _pen,
+                       _set_left_label, _style_plot, apply_plot_theme,
+                       refresh_pg_config)
 from .theme import C, LAP_COLORS
 
 N_POINTS = 600
@@ -38,16 +39,28 @@ class DeltaPanel(QWidget):
         lay.setSpacing(2)
 
         self.glw = pg.GraphicsLayoutWidget()
+        apply_plot_theme(self.glw)
         self.glw.ci.layout.setVerticalSpacing(10)
         lay.addWidget(self.glw, 1)
 
         self._info = QLabel("")
-        self._info.setStyleSheet(f"color:{C['text_dim']};font-size:8pt;")
+        self._info.setObjectName("PlotHint")
         lay.addWidget(self._info)
 
         self._empty = None
+        self._sess = None
+        self._laps: list = []
         self._build_axes()
         self.draw(None, [])
+
+    def restyle(self) -> None:
+        """主题切换后重绘（配色写在 PlotItem 上，QSS 管不到）。"""
+        self._info.setObjectName("PlotHint")
+        self._info.setStyleSheet("")
+        refresh_pg_config()
+        apply_plot_theme(self.glw)
+        self.draw(self._sess, self._laps)
+        self.update()
 
     def _build_axes(self) -> None:
         for b in self._boxes.values():
@@ -74,6 +87,7 @@ class DeltaPanel(QWidget):
         b_v.pi.setXLink(b_t.pi)
 
     def draw(self, sess, laps: list) -> None:
+        self._sess, self._laps = sess, laps
         self._build_axes()
         if not sess or not laps:
             _empty_hint(self, "未选中圈次")

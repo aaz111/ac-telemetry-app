@@ -29,6 +29,34 @@ from .theme import C, LAP_COLORS
 pg.setConfigOptions(background=C["plotbg"], foreground=C["text_dim"],
                     antialias=True)
 
+
+def refresh_pg_config() -> None:
+    """
+    重设 pyqtgraph 的全局背景/前景（切主题时调）。
+
+    ⚠ 只做这一件事**不够** —— 已经建好的 `GraphicsLayoutWidget` 的背景是
+    它**创建那一刻**从 `setConfigOptions` 读的快照，之后再改全局配置对它
+    没有任何影响。结果就是"外壳换成深色、图表区还是白的"（用户截图指出）。
+    所以每个面板还要调 `apply_plot_theme(glw)` 显式刷背景。
+    """
+    pg.setConfigOptions(background=C["plotbg"], foreground=C["text_dim"],
+                        antialias=True)
+
+
+def apply_plot_theme(glw) -> None:
+    """
+    把某个 pyqtgraph 画布的背景刷成当前主题。
+
+    必须在两处调用：面板 `__init__` 建完 glw 之后、以及 `restyle()` 里。
+    """
+    if glw is None:
+        return
+    try:
+        glw.setBackground(C["plotbg"])
+        glw.update()
+    except Exception:
+        pass
+
 UI_FONT = "Microsoft YaHei UI"
 TICK_FONT = QFont(UI_FONT, 8)
 LABEL_FONT = QFont(UI_FONT, 8)
@@ -85,8 +113,9 @@ def _is_double_click(ev) -> bool:
 
 def _style_plot(pi: pg.PlotItem, hide_x: bool = False,
                 show_x_label: bool = False, xlabel: str = "") -> None:
-    """统一的深色坐标轴样式。"""
-    pi.showGrid(x=True, y=True, alpha=0.16)
+    """统一的坐标轴样式（颜色/网格透明度都跟随当前主题）。"""
+    # 网格 alpha 走主题：浅色底上 0.16 等于看不见参考线
+    pi.showGrid(x=True, y=True, alpha=float(C.get("grid_alpha", 0.16)))
     pi.setMenuEnabled(False)
     pi.hideButtons()
     pi.setContentsMargins(0, 0, 0, 0)
@@ -264,13 +293,19 @@ class _PlotBox:
         用 pyqtgraph 原生的 PlotDataItem(fillLevel=...) 而不是
         FillBetweenItem：后者每次 setData 都要重算多边形，实测 2 ms/条，
         六条填充就是 12 ms，实时页会被它拖垮；原生填充 0.056 ms，快 40 倍。
+
+        **alpha 会乘主题系数 `C["fill_mul"]`**（2026-12-05 加浅色主题）：
+        深色底上 0.20 的填充刚好，同样的值在白色绘图区上会变成整片实色，
+        把网格和线条全盖住（实测截图：油门/刹车糊成两大块绿红色）。
+        浅色主题把系数设成 0.30，得到淡淡的水彩效果。
         """
         x = np.asarray(x, dtype=float)
         y = np.asarray(y, dtype=float)
         if len(x) < 2:
             return None
+        a = float(alpha) * float(C.get("fill_mul", 1.0))
         it = pg.PlotDataItem(
-            x, y, pen=pg.mkPen(None), brush=_brush(color, alpha),
+            x, y, pen=pg.mkPen(None), brush=_brush(color, a),
             fillLevel=float(base))
         it.setZValue(z)
         return self.add(vb or self.vb, it)
@@ -376,8 +411,10 @@ class _Overlay(QLabel):
     def __init__(self, parent: QWidget, target: QWidget | None = None):
         super().__init__(parent)
         self.setAlignment(Qt.AlignCenter)
-        self.setStyleSheet(f"color:{C['text_dim']};background:{C['plotbg']};"
-                           f"font-size:11pt;")
+        self.setObjectName("EmptyHint")
+        # 颜色走 QSS（`QLabel#EmptyHint`），不写死内联样式 ——
+        # 内联样式在切主题时不会更新，深色底的白字会留在浅色界面上。
+        self.setStyleSheet("")
         self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self._target = target or parent
         self._target.installEventFilter(self)
@@ -447,12 +484,15 @@ class PlotPanel(QWidget):
         self._focus: str | None = None   # 聚焦的单图 key，None = 四联全显
         self._focus_prev: str | None = None
         self._mini_ref_lap = None        # mini sector 的基准圈（最快有效圈）
+        # 跨文件对比时，同一赛道布局下的全部有效圈（空 = 关掉跨文件）
+        self._cross_valid: list = []
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(6, 6, 6, 2)
         lay.setSpacing(2)
 
         self.glw = pg.GraphicsLayoutWidget()
+        apply_plot_theme(self.glw)
         self.glw.ci.layout.setVerticalSpacing(10)
         lay.addWidget(self.glw, 1)
 
@@ -706,13 +746,21 @@ class PlotPanel(QWidget):
             # 换算比例，末段会一直画到 X 轴尽头，比曲线多出 68 px
             # （用户反馈："圈内时间下要与曲线左右对齐"）。
             #
-            # 所以把终点收窄到**当前圈的圈速**；进度轴下曲线终点本来就是
-            # 100%，用 100 即可。
+            # ⚠ **终点不能用游戏圈速**（2026-12-05 修）。
+            # 起终点不重合 / 强制过维修区的赛道（纽北 touristenfahrten），
+            # 一圈墙钟时长比游戏圈速长 30+ 秒（实测 334.709 vs 298.006，
+            # 那段路本来就不计时，见 HANDOVER 6.43）。而曲线画的是**帧时刻**
+            # （墙钟）—— 拿圈速当终点，bar 会短 108 px，界面上表现为
+            # "分段条比曲线早收尾一大截"。
+            #
+            # 正确基准是**曲线数据的实际 X 终点**：与曲线同源，任何赛道形态
+            # 都成立（进度轴下曲线铺满 0~100，用 100 即可）。
             cur = self._solo or self._best or (
                 self._laps[0] if self._laps else None)
             if self._xmode != "progress":
-                if cur is not None and cur.lap_time_s > 0:
-                    xh = min(float(xh), float(cur.lap_time_s))
+                end = self._curve_x_end(cur)
+                if end is not None and end > 0:
+                    xh = min(float(xh), float(end))
             else:
                 xh = 100.0
                 xl = 0.0
@@ -720,6 +768,33 @@ class PlotPanel(QWidget):
             self.mini_bar.set_view_range(xlo, xhi, float(xl), float(xh))
         except Exception:
             pass
+
+    def _curve_x_end(self, lap: "Lap | None") -> float | None:
+        """
+        曲线数据在本圈的**实际 X 终点**（秒）。
+
+        取 pedal 行里已画 item 的 `xData` 末值 —— 那就是曲线真正画到的
+        位置，与曲线严格同源。取不到时退回帧时刻跨度，最后才退圈速。
+        """
+        xs: list[float] = []
+        b = self._boxes.get("pedal")
+        if b is not None:
+            for _vb, it in b._items:
+                xd = getattr(it, "xData", None)
+                if xd is not None and len(xd):
+                    try:
+                        xs.append(float(xd[-1]))
+                    except (TypeError, ValueError):
+                        pass
+        if xs:
+            return max(xs)
+        # 兜底：用帧时刻（墙钟），不是游戏圈速
+        if lap is not None and lap.frames:
+            try:
+                return float(lap.frames[-1].t - lap.frames[0].t)
+            except Exception:
+                pass
+        return None
 
     def _on_x_range_changed(self, *args) -> None:
         """ViewBox 的 X 范围变化（滚轮/拖拽/程序设置）→ 刷新 sector 条。"""
@@ -766,12 +841,21 @@ class PlotPanel(QWidget):
 
         # 每段在 x 轴上的范围
         if prog:
-            # 进度轴：按 ncp 直接切
-            spans = []
-            for k in range(3):
-                lo = k / 3.0
-                hi = (k + 1) / 3.0
-                spans.append((lo * 100.0, hi * 100.0))
+            # 进度轴：按**真实的 sector 边界**切，不能用 k/3 均分
+            #
+            # 2026-12-04 修：原来写死 `k/3.0`，而纽北的分段边界是
+            # ncp 0.47 / 0.78（不是 0.33 / 0.66）。均分出来的三段
+            # 与曲线上的实际分段对不上，视觉上只看到 S1
+            # （用户实测：左边表格有三段，右边图表只有 S1）。
+            from core.mini_sector import sector_bounds
+            bnd = sector_bounds(lap, self._sess.static.track
+                                if self._sess else "")
+            if bnd and len(bnd) >= 4:
+                spans = [(bnd[k] * 100.0, bnd[k + 1] * 100.0)
+                         for k in range(3)]
+            else:
+                spans = [(k * 100.0 / 3.0, (k + 1) * 100.0 / 3.0)
+                         for k in range(3)]
             x_min, x_max = 0.0, 100.0
         else:
             # 时间轴：按 sector 号变化的帧时刻切
@@ -789,22 +873,41 @@ class PlotPanel(QWidget):
                 track = (self._sess.static.track or "").lower() \
                     if self._sess else ""
                 lo, hi = _SECTOR_BOUNDS_DEFAULT
-                for key, bnd in _SECTOR_BOUNDS.items():
+                for key, bnd2 in _SECTOR_BOUNDS.items():
                     if key in track:
-                        lo, hi = bnd
+                        lo, hi = bnd2
                         break
-                # ncp → 时间：扫一遍找 ncp 首次越过边界的那一帧
-                marks = [0.0]
-                crossed_lo = crossed_hi = False
-                for f in fs[1:]:
-                    if not crossed_lo and f.ncp >= lo:
-                        marks.append(f.t - t0)
-                        crossed_lo = True
-                    elif crossed_lo and not crossed_hi and f.ncp >= hi:
-                        marks.append(f.t - t0)
-                        crossed_hi = True
-                        break
-                marks.append(t_end)
+                # **边界时刻必须与 `lap_sectors` 的算法同源**（2026-12-04 修）
+                #
+                # `lap_sectors` 的老存档回退走 `_sectors_from_ncp()`，
+                # 它是**逐帧累加**：每帧的 `dt` 归到"该帧 ncp 所在的段"。
+                # 这里如果用 `np.interp` 找 ncp 越过边界的时刻，会得到
+                # 另一套数值 —— 实测纽北圈2 的 S1 用时 108.338s，
+                # 而 interp 算出的边界在 118.130s，差 9.8s，
+                # 界面上"分段条位置"和"显示用时"自相矛盾。
+                #
+                # 所以这里也逐帧累加，得到每个段的**累计结束时刻**。
+                ends: list[float] = [0.0, 0.0, 0.0]
+                acc = 0.0
+                # ncp 要展开：圈首不一定在 0（纽北是 0.8692）
+                from core.session import _unroll_ncp
+                xs, _ = _unroll_ncp(fs)
+                base = xs[0]
+                prev_x = base                  # 上一帧的归零进度
+                for i in range(1, len(fs)):
+                    dt = fs[i].t - fs[i - 1].t
+                    # 这一帧的 dt 归到"上一帧所在段"（与 _sectors_from_ncp
+                    # 的 `out[seg] += dt` 保持同一归属规则）
+                    rel = prev_x
+                    seg = 0 if rel < lo else (1 if rel < hi else 2)
+                    acc += dt
+                    ends[seg] = acc
+                    prev_x = xs[i] - base
+                # 补齐各段结束时刻（某段没帧时沿用上一段）
+                for k in range(1, 3):
+                    if ends[k] <= 0:
+                        ends[k] = ends[k - 1]
+                marks = [0.0, ends[0], max(ends[1], ends[0]), t_end]
             else:
                 marks = [0.0]
                 prev = fs[0].sector
@@ -931,21 +1034,47 @@ class PlotPanel(QWidget):
             pass
 
     def _mini_valid_laps(self, laps: list[Lap] | None = None) -> list[Lap]:
-        """有效圈（圈速 > 5s 且 valid）：mini sector 的生效条件。"""
+        """
+        有效圈（圈速 > 5s 且 valid + 通过完整性校验）：mini sector 的生效条件。
+
+        **跨文件对比时**（`self._cross_valid` 非空）返回的是**同一赛道布局
+        下所有文件的有效圈**，不只是当前文件的。原因：起终点不重合的赛道
+        （纽北 touristenfahrten 等）一次采集只跑完一圈，单文件永远只有
+        1 个有效圈，mini sector 永远不显示 —— 而那正是最需要分段对照的场景。
+        """
+        if self._cross_valid:
+            return list(self._cross_valid)
         src = laps if laps is not None else self._laps
-        return [l for l in src if l.valid and l.lap_time_s > 5]
+        out = []
+        for l in src:
+            if not l.valid or l.lap_time_s <= 5:
+                continue
+            if self._sess is not None and l.integrity(self._sess.track_length):
+                continue
+            out.append(l)
+        return out
+
+    def set_cross_valid_laps(self, laps: list[Lap]) -> None:
+        """
+        设置跨文件的"同赛道布局有效圈"集合（主窗口调用）。
+
+        传空列表表示关掉跨文件模式，回到"只看当前会话"的判据。
+        `_mini_valid_laps` 会优先用它 —— 这样 mini sector 的触发条件
+        就从"单次记录 ≥2 个有效圈"变成"该赛道布局累计 ≥2 个有效圈"。
+        """
+        self._cross_valid = list(laps or [])
 
     def _mini_context(self, laps: list[Lap]):
         """
         组装 mini sector 数据：返回 ((当前圈, MiniSectorSet), 基准圈) 或 (None, None)。
 
-        基准 = 本次会话最快有效圈；当前圈 = 正在显示的那圈
+        基准 = 有效圈里最快的；当前圈 = 正在显示的那圈
         （solo 优先 → 最快圈 → 第一圈），与 sector 条的选择逻辑一致。
         """
         from core.mini_sector import N_MINI, build, reference_from
 
         valid = self._mini_valid_laps(laps)
-        # 用户要求：仅在有至少两个有效圈时生效
+        # 至少两个有效圈才生效（跨文件时可来自不同文件）
         if len(valid) < 2:
             return None, None
 
@@ -972,6 +1101,28 @@ class PlotPanel(QWidget):
         return (cur, data), best
 
     # --------------------------------------------------------- 绘制
+    def restyle(self) -> None:
+        """
+        主题切换后重绘（保留当前数据与缩放/聚焦状态）。
+
+        **必须重绘**而不是只改样式：pyqtgraph 的坐标轴笔、标题颜色、
+        网格透明度、曲线填充色都是建轴/画图时**写死**在 PlotItem 上的，
+        外面 `setStyleSheet` 管不到它们。只改 QSS 会得到"白窗口 + 黑图"。
+
+        沿用 `draw()` 的完整重绘路径（它会重建 axes），数据本身没变
+        所以视觉结果与切换前一致，只换了配色。
+        """
+        self._info.setObjectName("PlotHint")
+        self._info.setStyleSheet("")       # 让 QSS 接管
+        refresh_pg_config()
+        apply_plot_theme(self.glw)         # 画布背景是创建时快照，必须显式刷
+        if self._sess is not None:
+            self.draw(self._sess, self._laps, self._best)
+        else:
+            self._build_axes()
+        apply_plot_theme(self.glw)         # _build_axes 里 glw.clear() 会重置
+        self.update()
+
     def draw(self, sess: Session, laps: list[Lap],
              best: Lap | None = None) -> None:
         self._sess = sess
@@ -1150,9 +1301,16 @@ class PlotPanel(QWidget):
         # ---- 电量 ----
         if chg.max() > 0.5:
             if hi:
-                # 从 0 填会糊住整块底，填到曲线下方一点点更清楚
-                base = max(0.0, float(np.min(chg)) - 2.0)
-                b["ers"].fill(t, chg, base, color, 0.14, z=-10)
+                # **基线用 0，与油门/刹车/速度一致**（2026-12-05 修）
+                #
+                # 原来填到 `min(chg) - 2`，理由是"从 0 填会糊住整块底"。
+                # 但那样填充区是「曲线下方到最低电量」，读起来像一条
+                # 悬空的带子，和图里其它曲线（都填到 0 轴）不一致，
+                # 用户截图指出"色块填充是以最低电量为下界"。
+                #
+                # 电量轴本来就是 0~105%，从 0 填是有意义的（表示剩余量），
+                # 糊的问题靠 alpha 解决即可（fill_mul 已按主题调过）。
+                b["ers"].fill(t, chg, 0.0, color, 0.14, z=-10)
             b["ers"].plot(t, chg, _pen(color, lw, alpha), z=5)
 
         # ---- ERS 档位 ----
@@ -1307,6 +1465,7 @@ class TyrePanel(QWidget):
         lay.setSpacing(2)
 
         self.glw = pg.GraphicsLayoutWidget()
+        apply_plot_theme(self.glw)
         self.glw.ci.layout.setHorizontalSpacing(14)
         self.glw.ci.layout.setVerticalSpacing(8)
         lay.addWidget(self.glw, 1)
@@ -1416,8 +1575,20 @@ class TyrePanel(QWidget):
         # 重建后重新应用聚焦，否则重绘会退回 2×3 网格
         self._apply_focus()
 
+    def restyle(self) -> None:
+        """主题切换后重绘（配色写在 PlotItem 上，QSS 管不到）。"""
+        self._info.setObjectName("PlotHint")
+        self._info.setStyleSheet("")
+        refresh_pg_config()
+        apply_plot_theme(self.glw)
+        self.draw(getattr(self, "_sess", None), getattr(self, "_laps", []))
+        apply_plot_theme(self.glw)
+        self.update()
+
     def draw(self, sess: Session | None, laps: list[Lap]) -> None:
         self._build_axes()
+        # 记住数据，供 restyle()（切主题）重绘用
+        self._sess, self._laps = sess, laps
         if not sess or not laps:
             _empty_hint(self)
             self._info.setText("")
@@ -1508,10 +1679,12 @@ class GGPanel(QWidget):
         row = QHBoxLayout()
         row.setSpacing(4)
         self.glw_gg = pg.GraphicsLayoutWidget()
+        apply_plot_theme(self.glw_gg)
         row.addWidget(self.glw_gg, 125)
         self.cbar = _ColorBar("km/h")
         row.addWidget(self.cbar, 0)
         self.glw_t = pg.GraphicsLayoutWidget()
+        apply_plot_theme(self.glw_t)
         row.addWidget(self.glw_t, 100)
         lay.addLayout(row, 1)
 
@@ -1616,8 +1789,27 @@ class GGPanel(QWidget):
         # 重建后重新应用聚焦状态（此时还没数据，_refit_gg 会被 _gg_lim=0 跳过）
         self._apply_focus()
 
+    def restyle(self) -> None:
+        """
+        主题切换后重绘。
+
+        G-G 页有**两个**画布（`glw_gg` 散点图 + `glw_t` 时序图），两个都要刷
+        背景 —— 只刷一个会得到"左黑右白"的半截效果。
+        """
+        self._info.setObjectName("PlotHint")
+        self._info.setStyleSheet("")
+        refresh_pg_config()
+        for g in (self.glw_gg, self.glw_t):
+            apply_plot_theme(g)
+        self.draw(getattr(self, "_sess", None), getattr(self, "_laps", []))
+        for g in (self.glw_gg, self.glw_t):
+            apply_plot_theme(g)
+        self.update()
+
     def draw(self, sess: Session | None, laps: list[Lap]) -> None:
         self._build_axes()
+        # 记住数据，供 restyle()（切主题）重绘用
+        self._sess, self._laps = sess, laps
         if not sess or not laps:
             _empty_hint(self)
             self._info.setText("")

@@ -18,6 +18,15 @@ import sys
 import time
 from pathlib import Path
 
+# 控制台可能是 GBK（中文 Windows 默认），脚本里的 ✓ ⚑ ✗ 这类符号
+# 会抛 UnicodeEncodeError 中断打包（实测踩到：`_rescue_dist_data`
+# 打印 ⚑ 时崩，导致打包在"抢救数据"这一步就退出）。
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
 ROOT = Path(__file__).resolve().parent
 DIST = ROOT / "dist"
 BUILD = ROOT / "build"
@@ -56,6 +65,53 @@ def _kill_running_exe() -> int:
     return n
 
 
+def _rescue_dist_data() -> int:
+    """
+    清理 dist/ 之前，把只存在于 dist 里的采集数据复制回工作区 data/。
+
+    **为什么需要这个**（2026-12-04 事故）
+    ------------------------------------
+    打包版的 `app_root()` 是 exe 所在目录，所以用打包版跑采集时，
+    数据直接写进 `dist/AC遥测分析/data/`。如果用户还没把数据拷出来，
+    那它就是**唯一副本**，而本脚本第一步就是 `清理 dist/` —— 直接删光。
+
+    实测事故：用户新鲜的 touristenfahrten 3 圈实测（21.94 MB）只有
+    dist 里一份，工作区那份是我复制去做验证的临时副本且已删除。
+    结果两边都没了，回收站和卷影副本也都没有，完全无法恢复。
+
+    现在的策略：**把 dist/data 下的 json 全部镜像回工作区**，
+    工作区已有的跳过（保留工作区版本）。这样 dist 永远不会是唯一副本。
+
+    返回抢救的文件数。
+    """
+    src = DIST / NAME / "data"
+    if not src.exists():
+        return 0
+    dst_root = ROOT / "data"
+    n = 0
+    rescued = []
+    try:
+        for p in src.rglob("*.json"):
+            rel = p.relative_to(src)
+            target = dst_root / rel
+            if target.exists():
+                continue        # 工作区已有，不覆盖
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(p, target)
+            n += 1
+            rescued.append(str(rel))
+    except Exception as e:
+        print(f"  ⚠ 抢救 dist 数据时出错: {e}")
+    if n:
+        print(f"\n⚑ 抢救 {n} 个只存在于 dist 的采集文件 -> data/")
+        for r in rescued[:10]:
+            print(f"    {r}")
+        if len(rescued) > 10:
+            print(f"    … 另有 {len(rescued) - 10} 个")
+        print("  （这些文件原本会被「清理 dist/」删掉）")
+    return n
+
+
 def main() -> int:
     with_data = "--no-data" not in sys.argv
     # --release：打包用于公开发布。强制不带 data/，且不复制 records/
@@ -83,6 +139,18 @@ def main() -> int:
     # `PermissionError: [WinError 5] 拒绝访问: ..._internal\numpy\...pyd`
     # 失败。实测踩到过一次（自己验证时留下的 exe 没关干净）。
     _kill_running_exe()
+
+    # ⚠⚠ 清理 dist/ 之前**先抢救只存在于 dist 里的采集数据**。
+    #
+    # 2026-12-04 事故：用户新鲜的 touristenfahrten 3 圈实测数据只放在
+    # `dist/AC遥测分析/data/` 里（工作区 data/ 里那份是我复制出来做验证的
+    # 临时副本，验证完删了），紧接着跑本脚本 —— 第一步 `清理 dist/` 把
+    # 唯一原件也删了。数据 21.94 MB，回收站和卷影都没有，无法恢复。
+    #
+    # 现在：清理前把 dist/data 下**工作区没有的** json 复制回工作区 data/，
+    # 这样 dist 里的数据永远不会是唯一副本。
+    _rescue_dist_data()
+
     for d in (DIST, BUILD):
         if d.exists():
             print(f"清理 {d.name}/")
