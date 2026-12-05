@@ -72,3 +72,5 @@ check_*.py
 test_*.py
 verify_*.py
 smoke_test.py
+node_modules/
+node_modules.orig/
