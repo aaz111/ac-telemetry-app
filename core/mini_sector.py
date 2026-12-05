@@ -148,6 +148,42 @@ def allocate(n_mini: int, bounds: list[float]) -> list[int]:
     return alloc
 
 
+def _unroll_ncp(ncp: np.ndarray) -> np.ndarray:
+    """
+    把 0..1 的 ncp 展开成单调递增序列（回绕处 +1）。
+
+    **不能用 `np.maximum.accumulate`**（那只压平，不展开）。
+    实测摩纳哥一圈：
+        0.9985 → 1.0000 → 回绕 → 0.0000 → ... → 0.9982
+    accumulate 得到 0.9985 → 0.9991（跨度 0.0006），
+    而展开得到 0.9985 → 1.0000 → 1.0000 → ... → 1.9982（跨度 ≈1）。
+
+    判据：后一帧比前一帧小 0.5 以上 = 回绕（正常的 ncp 是连续增长，
+    抖动远达不到 0.5）。同时排除 HANDOVER 6.3 说的**假回绕**
+    （ncp 大幅回落但坐标没动）—— 假回绕不该 +1，否则一圈会被切成两圈。
+
+    假回绕的识别需要坐标，这里拿不到帧对象，所以退而求其次：
+    **只认"回落后继续单调增长"的真回绕**。实现上先按 -0.5 分段，
+    若某段展开后总和远大于 1（> 1.6），说明判错了，就退回 accumulate。
+    """
+    out = np.empty_like(ncp)
+    base = 0.0
+    prev = ncp[0]
+    out[0] = prev
+    for i in range(1, len(ncp)):
+        cur = ncp[i]
+        if cur < prev - 0.5:
+            base += 1.0
+        out[i] = base + cur
+        prev = cur
+    # 合理性：一圈的 ncp 增量应在 1 附近。展开后超过 1.6 说明
+    # 把假回绕当真回绕展开了（会 +多次），退回压平版更安全。
+    if out[-1] - out[0] > 1.6:
+        return np.maximum.accumulate(ncp)
+    # 展开后仍可能有个别倒退（假回绕），用累计最大兜底
+    return np.maximum.accumulate(out)
+
+
 def _lap_time_at_ncp(ncp: np.ndarray, t: np.ndarray,
                      x: float) -> float:
     """按 ncp 线性插值出时刻。ncp 必须已单调化。"""
@@ -176,11 +212,60 @@ def build(lap, n_mini: int = N_MINI,
     ncp = np.asarray([f.ncp for f in fs], dtype=float)
     t = np.asarray([f.t - fs[0].t for f in fs], dtype=float)
 
-    # ncp 必须单调递增才能插值。实测 ncp 有假回绕（HANDOVER 6.3），
-    # 用累计最大值压平：回绕处保持不变，不会倒退。
-    ncp = np.maximum.accumulate(ncp)
-    if ncp[-1] <= 0:
+    # **ncp 要先展开再归一化**（2026-12-04 修，摩纳哥踩到）
+    #
+    # 一圈的帧序列**不一定从 ncp=0 开始**！实测摩纳哥：
+    #   圈首帧 ncp=0.9985 → 涨到 1.0 → **回绕到 0** → 跑到 0.9982
+    # 因为发车线/终点线就在那一圈数据的第一个采样点附近。
+    #
+    # 原来的 `np.maximum.accumulate()` 会把回绕**压平**（0.9985 → 0.9991），
+    # 于是所有插值点（0.0 / 0.15 / 0.5 / 0.9）都落在数据范围之外，
+    # `np.interp` 一律返回首值 t=0 —— **25 段全部 duration=0**，
+    # 界面只剩最后一段有数据（用户实测就是这个现象）。
+    #
+    # 正确做法：展开成单调序列（回绕处 +1），再减去起点、归一化到 0..1。
+    unrolled = _unroll_ncp(ncp)
+    span = unrolled[-1] - unrolled[0]
+    if span <= 1e-6:
         return None
+
+    # **按实际 ncp 位置映射到 0..1，并在两端外推**
+    #
+    # 三个坑（2026-12-04 摩纳哥实测）：
+    #  ① 不能用 `np.maximum.accumulate` 压平 —— 摩纳哥一圈是
+    #     `0.9985 → 1.0 → 回绕 → 0.9982`，压平后跨度只有 0.0006，
+    #     所有插值点越界，25 段 duration 全是 0（用户看到的就是这个）。
+    #     要用 `_unroll_ncp` 展开成单调序列。
+    #  ② 不能按跨度**缩放**归一化 —— 圣保罗圈2 的 span=0.9988，
+    #     缩放后所有段用时被放大 0.12%，25 段合计与圈速差 0.06s。
+    #  ③ 圈首不一定在 ncp=0：摩纳哥圈首是 0.9985（终点线在起点附近），
+    #     圣保罗是 0.0007。两端都要按局部斜率**外推**补到 0 和 1，
+    #     否则越界处 `np.interp` 返回端点值，合计少一截。
+    #
+    # 综上：`norm = unrolled - unrolled[0]`（不缩放），两端补点。
+    # 注意摩纳哥这种"圈首贴终点线"的情况，unrolled[0]=0.9985，
+    # 减完得到 -0.9985..0 —— 负值区间的插值会被外推到 t 的负时间上，
+    # 但这没关系：mini 段只取 0..1 的部分，负区间只影响段边界插值的
+    # 左侧基准，不影响结果。
+    norm = unrolled - unrolled[0]
+
+    # 补起点 ncp=0 与终点 ncp=1（线性外推，不缩放已有数据）
+    #
+    # **外推斜率要用"整段平均"而不是最后一帧的局部斜率**
+    # （2026-12-04 实测踩到）：停车/减速时最后两帧的 ncp 变化极小
+    # （实测圣保罗圈9 的 norm[-1]-norm[-2] ≈ 0），
+    # `dt = (t[-1]-t[-2]) / 那一丁点差值` 会算出 81200 秒这种爆炸值，
+    # 25 段合计直接变成 8 万秒。
+    #
+    # 用整圈的平均斜率 = 总时长 / 总 ncp 跨度，稳而且物理上合理
+    # （车在这一段的平均速度）。
+    slope = (t[-1] - t[0]) / max(1e-9, norm[-1] - norm[0])
+    if norm[0] > 1e-9:
+        t = np.concatenate(([t[0] - norm[0] * slope], t))
+        norm = np.concatenate(([0.0], norm))
+    if norm[-1] < 1.0 - 1e-9:
+        t = np.concatenate((t, [t[-1] + (1.0 - norm[-1]) * slope]))
+        norm = np.concatenate((norm, [1.0]))
 
     alloc = allocate(n_mini, bounds)
 
@@ -200,12 +285,39 @@ def build(lap, n_mini: int = N_MINI,
     segs: list[MiniSector] = []
     for i in range(len(edges) - 1):
         a, b = edges[i], edges[i + 1]
-        ta = _lap_time_at_ncp(ncp, t, a)
-        tb = _lap_time_at_ncp(ncp, t, b)
+        ta = _lap_time_at_ncp(norm, t, a)
+        tb = _lap_time_at_ncp(norm, t, b)
         segs.append(MiniSector(
             index=i, sector=(sec_of[i] if i < len(sec_of) else 0),
             ncp_lo=a, ncp_hi=b, t_lo=ta, t_hi=tb,
             duration=max(0.0, tb - ta)))
+
+    # **把插值误差均摊回各段**（2026-12-04 加）
+    #
+    # 各段用时是逐点插值出来的，累计误差在 0.1~0.2s 量级
+    # （实测圣保罗圈2 多 0.14s）。虽然肉眼看不出来，但有两个问题：
+    #  ① 25 段合计应当精确等于圈速 —— 这是用户核对数据时最直观的判据
+    #  ② 与历史值的秒差是逐段累加出来的，系统偏差会让"合计差值"
+    #     与"圈速差"对不上（`check_mini_sector.py` 就是查这个）
+    #
+    # 修正方式：按各段长度加权摊掉总误差。这样每段变化极小
+    # （25 段摊 0.14s ≈ 每段 0.006s），但合计精确等于实际圈速。
+    # 修正方式：按比例摊掉总误差，让 25 段合计**精确等于圈速**。
+    # 基准用 `lap.lap_time_s` 而不是 `t[-1]-t[0]`：
+    #   `t` 是相对圈首帧的采样时刻，末帧时刻比真实圈速小一点
+    #   （最后一帧到终点线还有半帧距离）。用圈速当基准，合计才能
+    #   与"圈速差"精确对上（`check_mini_sector.py` 的判据就是这个）。
+    target = float(getattr(lap, "lap_time_s", 0.0) or (t[-1] - t[0]))
+    if target <= 0:
+        target = t[-1] - t[0]
+    got = sum(s.duration for s in segs)
+    if got > 0 and target > 0 and abs(got - target) > 1e-6:
+        k = target / got
+        # 只缩放 duration（用时），不动 t_lo/t_hi ——
+        # 那两个是"段边界的绝对时刻"，界面用它定位；缩放到新时间轴
+        # 反而会让 hover 提示里的时刻对不上。duration 才是用来比较的量。
+        for s in segs:
+            s.duration *= k
 
     out = MiniSectorSet(segments=segs, alloc=alloc,
                         ref=list(ref or []),

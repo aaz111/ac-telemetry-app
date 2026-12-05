@@ -49,6 +49,11 @@ export AC_ROOT=/path/to/assettocorsa    # Linux/Wine
 
 ## 当前状态：回放 + 实时
 
+**界面**：iOS 风格 —— 纯色分层卡片、大圆角、分段控件页签、胶囊开关，
+**深色 / 浅色两套主题**，右上角按钮三态循环切换（浅色 → 深色 → 跟随系统），
+选择会记住（存 `records/ui_state.json`）。
+数据文件下拉**最多显示 15 条**，超出用滚动。
+
 **回放模式**（读已保存的 json，不依赖游戏运行）：
 
 - 自动识别**赛道**与**车辆**信息（名称、长度、圈数、DRS/ERS 能力）
@@ -87,7 +92,8 @@ export AC_ROOT=/path/to/assettocorsa    # Linux/Wine
   画在下方分段条上方，颜色规则同 S1/S2/S3（紫=更快 / 绿=持平 / 黄=更慢），
   悬停看该段用时与秒差。**仅在有 ≥2 个有效圈时显示**
   两条 bar 的对齐目标随 X 轴模式变化：**赛道进度下贴图表右边界，
-  圈内时间下贴曲线右端**（曲线只到当前圈圈速，右边是留白）
+  圈内时间下贴曲线右端**（曲线画的是帧时刻/墙钟；起终点不重合的赛道
+  上它比游戏圈速长 30+ 秒，所以基准取曲线自己的数据终点）
 - 四个 Tab 页：
   1. **主曲线**（四联）——
      - 油门(绿) / 刹车(红)：配色恒定，只有最快圈做色块填充
@@ -116,7 +122,9 @@ export AC_ROOT=/path/to/assettocorsa    # Linux/Wine
 - 顶部仪表：速度 / 挡位 / 转速 / 油门 / 刹车 / 电量 / 当前圈 / 最快圈
 - 三联实时曲线（最近 40 秒滑动窗口）：油门刹车、挡位速度、电量功率
 - 采样率可选 10/20/30/60 Hz，实测 30 Hz 无丢帧
-- 自动切圈（复用假回绕过滤判据）
+- **切圈以游戏内计时为准**（`completedLaps` 递增即切），圈速取游戏
+  `iLastTime` —— 与保存后回放看到的一致。采集从赛道中段开始时，
+  那一段（半截前圈 + 完整本圈）会判为**不完整圈**，不会冒充最快圈
 - **按圈自动存档**：勾选后每完成一个有效圈自动写入 `data/laps/`，
   文件名形如 `live_<时间戳>.json`，可直接用回放模式打开
 - **对比最快圈**：勾选后把当前圈与最快圈叠画——当前圈亮色实线+填充，
@@ -160,7 +168,17 @@ python app.py --selftest
 ```
 
 会逐项检查核心能力是否就位（AI 中心线解析、25 段 mini sector、
-三面板缩放、纵轴锁定等），输出 `SELFTEST <名称> OK`。
+主题切换、文件下拉限 15 行、界面状态持久化、实时首圈圈速、
+电量填充口径、快速扫描、三面板缩放、纵轴锁定等），
+输出 `SELFTEST <名称> OK`。
+
+截图与验证参数（自检/排障用）：
+
+```bash
+python app.py --tab 0 --shot shot.png      # 切到第 N 页并截图
+python app.py --file monza --tab 3 --shot shot.png   # 指定数据文件
+python app.py --theme light --shot shot.png  # 强制主题（不写偏好）
+```
 
 辅助工具：
 
@@ -176,12 +194,12 @@ python record_flag.py 420      # 后台记录 flag 全程变化（方格旗等�
 
 | 文件 | 说明 |
 |---|---|
-| `core/records.py` | 历史最快记录读写（`records/records.json`）|
+| `core/records.py` | 历史最快记录读写（`records/records.json`）+ 界面状态（`records/ui_state.json`）|
 | `core/export.py` | 导出：逐帧 CSV / 圈摘要 CSV / 控件 PNG |
 | `core/track_map.py` | AC 赛道地图（map.png + map.ini）、坐标换算、边界测量 |
 | `core/ai_line.py` | AI 中心线（ai/fast_lane.ai）解析，float32 全精度世界坐标 |
 | `ui/common.py` | 纯数据函数（ERS 功率、挡位补零、阶梯展开、速度分档） |
-| `ui/theme.py` | 深色配色 + 成绩四色（紫/绿/黄/蓝） |
+| `ui/theme.py` | 深色/浅色两套色板 + 三态切换 + 成绩四色（紫/绿/黄/青）|
 | `ui/sector_bar.py` | 曲线底部的分段条（S1/S2/S3 + 与历史秒差）|
 | `ui/delta_panel.py` | 差值视图（时间差 / 速度差）|
 | `ui/track_panel.py` | 赛道俯视（单圈 / 多圈叠加 / 差异）|

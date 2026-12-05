@@ -30,7 +30,8 @@ from core.records import get_record, load_records, session_key
 from core.session import data_dir, fmt_laptime
 from .common import ers_power_kw, fill_zero, gear_text, steps_post
 from .qt_plots import (_PlotBox, _brush, _empty_hint, _hide_hint, _pen,
-                       _set_left_label, _style_plot)
+                       _set_left_label, _style_plot, apply_plot_theme,
+                       refresh_pg_config)
 from .theme import C
 
 DATA_DIR = data_dir()
@@ -93,6 +94,7 @@ class LivePanel(QWidget):
         self._build_stats(lay)
 
         self.glw = pg.GraphicsLayoutWidget()
+        apply_plot_theme(self.glw)
         self.glw.ci.layout.setVerticalSpacing(10)
         lay.addWidget(self.glw, 1)
 
@@ -127,7 +129,7 @@ class LivePanel(QWidget):
         bar.addWidget(self.chk_compare)
 
         lbl = QLabel("采样率")
-        lbl.setStyleSheet(f"color:{C['text_dim']};font-size:8pt;")
+        lbl.setObjectName("PlotHint")
         bar.addWidget(lbl)
 
         self.cmb_hz = QComboBox()
@@ -137,44 +139,43 @@ class LivePanel(QWidget):
         bar.addWidget(self.cmb_hz)
 
         self.var_status = QLabel("未连接")
-        self.var_status.setStyleSheet(f"color:{C['text_dim']};font-size:8pt;")
+        self.var_status.setObjectName("PlotHint")
         bar.addWidget(self.var_status)
         bar.addStretch(1)
 
         self.var_hint = QLabel("")
-        self.var_hint.setStyleSheet(f"color:{C['text_dim']};font-size:8pt;")
+        self.var_hint.setObjectName("PlotHint")
         bar.addWidget(self.var_hint)
         lay.addLayout(bar)
 
     # ------------------------------------------------------------ 状态卡
     def _build_stats(self, lay: QVBoxLayout) -> None:
         card = QWidget()
-        card.setStyleSheet(f"background:{C['panel']};border-radius:4px;")
+        card.setObjectName("StatCard")
+        card.setStyleSheet("")
         inner = QHBoxLayout(card)
         inner.setContentsMargins(14, 8, 14, 8)
         inner.setSpacing(18)
 
         self._stat: dict[str, QLabel] = {}
         cols = [
-            ("speed", "速度", C["speed"], 6),
-            ("gear", "挡位", C["gear_line"], 4),
-            ("rpm", "转速", C["rpm"], 7),
-            ("gas", "油门", C["gas"], 5),
-            ("brake", "刹车", C["brake"], 5),
-            ("ers", "电量", C["ers"], 5),
-            ("lap", "当前圈", C["accent"], 9),
-            ("best", "最快圈", C["ers_reg"], 9),
+            ("speed", "速度", "StatSpeed", 6),
+            ("gear", "挡位", "StatGear", 4),
+            ("rpm", "转速", "StatRpm", 7),
+            ("gas", "油门", "StatGas", 5),
+            ("brake", "刹车", "StatBrake", 5),
+            ("ers", "电量", "StatErs", 5),
+            ("lap", "当前圈", "StatLap", 9),
+            ("best", "最快圈", "StatBest", 9),
         ]
-        for key, label, color, width in cols:
+        for key, label, obj, width in cols:
             box = QVBoxLayout()
             box.setSpacing(0)
             t = QLabel(label)
-            t.setStyleSheet(f"color:{C['text_dim']};font-size:7pt;"
-                            f"background:transparent;")
+            t.setObjectName("StatLabel")
             box.addWidget(t)
             v = QLabel("--")
-            v.setFont(QFont("Consolas", 16, QFont.Bold))
-            v.setStyleSheet(f"color:{color};background:transparent;")
+            v.setObjectName(obj)
             v.setMinimumWidth(width * 11)
             box.addWidget(v)
             inner.addLayout(box)
@@ -183,8 +184,27 @@ class LivePanel(QWidget):
         lay.addWidget(card)
 
         self.var_env = QLabel("")
-        self.var_env.setStyleSheet(f"color:{C['text_dim']};font-size:7pt;")
+        self.var_env.setObjectName("StatLabel")
         lay.addWidget(self.var_env)
+
+    def restyle(self) -> None:
+        """
+        主题切换后重绘：状态卡/曲线都要换色。
+
+        仪表数字的颜色原本是内联样式，现在走 QSS（`QLabel#StatSpeed` 等）——
+        所以这里不用重新设颜色，只要重建绘图区（坐标轴颜色写死在 PlotItem
+        上）即可。
+        """
+        refresh_pg_config()
+        apply_plot_theme(self.glw)
+        if getattr(self, "_boxes", None):
+            self._build_plot()
+            try:
+                self._redraw()
+            except Exception:
+                pass
+        apply_plot_theme(self.glw)
+        self.update()
 
     # ------------------------------------------------------------ 曲线
     def _build_plot(self) -> None:
@@ -494,9 +514,11 @@ class LivePanel(QWidget):
         self._fill_to(self._fill["gas"], t, gas, 0)
         self._fill_to(self._fill["brk"], t, brk, 0)
         self._fill_to(self._fill["spd"], t, kmh, 0)
-        # 电量从 0 填充会糊住整块底，填到当前最小值上方更清楚
-        chg_base = max(0.0, float(np.min(chg)) - 2.0) if len(chg) else 0.0
-        self._fill_to(self._fill["chg"], t if has_ers else [], chg, chg_base)
+        # 电量填充：**基线用 0**，与其它曲线一致（2026-12-05 修）
+        # 原来填到 `min(chg)-2`，填充区浮在底部、与油门/刹车/速度的
+        # 口径不一致（用户截图指出）。电量轴是 0~105%，从 0 填才表示
+        # "剩余电量"，糊底的问题靠 alpha 解决。
+        self._fill_to(self._fill["chg"], t if has_ers else [], chg, 0.0)
 
         if kw is not None and len(kw) > 2 and float(np.nanmax(np.abs(kw))) > 1:
             self._it["kw"].setVisible(True)
@@ -579,6 +601,15 @@ class LivePanel(QWidget):
         if st["frames"] < 10:
             self.var_hint.setText("数据太少，至少跑几秒")
             return
+        # 只保存有效圈（2026-12-04）：先说明会被裁掉几圈，避免用户以为丢数据
+        laps, _done, _latest = self.live.snapshot()
+        ok_n = sum(1 for l in laps if self.live.lap_is_savable(l)[0])
+        drop_n = len(laps) - ok_n
+        if ok_n == 0:
+            self.var_hint.setText(
+                f"没有有效圈可保存（共 {len(laps)} 圈均不完整），"
+                "请跑完一整圈再保存")
+            return
         out = group_dir(self.live.static)
         out.mkdir(parents=True, exist_ok=True)
         name = f"live_{datetime.now():%Y%m%d_%H%M%S}.json"
@@ -587,9 +618,10 @@ class LivePanel(QWidget):
         except Exception as e:
             self.var_hint.setText(f"保存失败: {e}")
             return
+        tail = f"，已剔除 {drop_n} 个不完整圈" if drop_n else ""
         self.var_hint.setText(
             f"已保存 {out.name}/{name}  "
-            f"({p.stat().st_size/1024:.0f} KB)")
+            f"({p.stat().st_size/1024:.0f} KB，{ok_n} 个有效圈{tail})")
 
     # ------------------------------------------------------------ 退出
     def shutdown(self) -> None:

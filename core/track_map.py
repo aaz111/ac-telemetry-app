@@ -147,6 +147,7 @@ class TrackMap:
     x_offset: float
     z_offset: float
     scale: float          # 米 / 像素
+    source: str = ""      # "layout:<名>" / "root" / "gen"，用于显示与诊断
 
     # 缓存：道路带掩码 + 道路像素坐标（首次使用时提取）
     _road: np.ndarray | None = field(default=None, repr=False, compare=False)
@@ -329,12 +330,200 @@ def _subpixel_edge(mask: np.ndarray, cx: float, cy: float,
 
 
 # ------------------------------------------------------ 查找与加载
-def find_map(track: str, layout: str = "") -> TrackMap | None:
+def _load_ini(ini: Path) -> dict[str, float] | None:
     """
-    找某赛道某布局的地图。
+    读 map.ini 的 [PARAMETERS]，失败返回 None。
 
-    目录结构：content/tracks/<track>/<layout>/map.png + data/map.ini
-    老赛道可能直接放在 content/tracks/<track>/ 下。
+    **不能要求所有值都是浮点数**：`gen_map.ini` 里还带一个
+    `GENERATION_HASH=<40 位十六进制>`，它对几何没用，但会让
+    `float(v)` 抛异常、整张图被丢弃（实测踩到 —— lasvegas23 的
+    gen_map 因此一直没被选中）。只保留能解析成数字的键。
+    """
+    try:
+        cp = configparser.ConfigParser()
+        cp.read(ini, encoding="utf-8")
+        if "PARAMETERS" not in cp:
+            return None
+        out: dict[str, float] = {}
+        for k, v in cp["PARAMETERS"].items():
+            try:
+                out[k.upper()] = float(v)
+            except (TypeError, ValueError):
+                continue        # GENERATION_HASH 这类非数值项跳过
+        return out or None
+    except Exception:
+        return None
+
+
+def _candidate_dirs(base: Path, layout: str) -> list[tuple[str, str, Path]]:
+    """
+    一张赛道图的所有候选目录，按**先验**优先级排列。
+
+    返回 [(source 标签, 用于 TrackMap.layout 的名字, 目录)]。
+
+    顺序不是随便定的（2026-12-04 实测）：
+      1. **gen_map**（`<track>/gen_map.png` + `gen_map.ini`）：AC 自己从真实
+         路面 mesh 生成的几何，最可信。全库 60 个赛道只有 lasvegas23 有。
+      2. 布局目录：`<track>/<layout>/map.png`
+      3. 赛道根目录：`<track>/map.png`（老赛道、或布局图缺失时的回退）
+
+    实测 lasvegas23：布局图的 map.png 在 ncp 0.04~0.12、0.24~0.40 两段
+    有 20~64 px 的系统偏移（作者手画的示意图，不是真实路面），
+    而 gen_map.png 在这些段只有 1~21 px。见 HANDOVER 6.39。
+    """
+    out: list[tuple[str, str, Path]] = []
+
+    # ① gen_map：AC 从路面 mesh 生成，几何最可信
+    if (base / "gen_map.png").exists() and (base / "gen_map.ini").exists():
+        out.append(("gen", layout or "", base))
+
+    # ② 布局目录（两种写法都试，见 ai_line._layout_variants 的说明）
+    seen: set[str] = set()
+    for name in _layout_variants(layout):
+        if name in seen:
+            continue
+        seen.add(name)
+        d = base / name
+        if d.is_dir():
+            out.append((f"layout:{name}", name, d))
+
+    # ③ 赛道根目录
+    out.append(("root", "", base))
+    return out
+
+
+def _layout_variants(layout: str) -> list[str]:
+    """
+    布局目录名的候选写法。
+
+    `static.trackConfiguration` 实测既见过 `layout_gp_a` 也见过 `gp_a`，
+    目录可能叫 `layout_gp_a`。两个方向都试，不做假设。
+    """
+    if not layout:
+        return []
+    out = [layout]
+    if layout.startswith("layout_"):
+        out.append(layout[len("layout_"):])
+    else:
+        out.append("layout_" + layout)
+    return out
+
+
+def _open_map(base: Path, source: str, layout_name: str, d: Path) -> TrackMap | None:
+    """从候选目录建一个 TrackMap（gen_map 与 map 的 ini 文件名不同）。"""
+    if source == "gen":
+        mp, ini = d / "gen_map.png", d / "gen_map.ini"
+    else:
+        mp, ini = d / "map.png", d / "data" / "map.ini"
+    if not (mp.exists() and ini.exists()):
+        return None
+
+    prm = _load_ini(ini)
+    if prm is None:
+        return None
+
+    from PySide6.QtGui import QImage
+    from PySide6.QtWidgets import QApplication
+    QApplication.instance() or QApplication([])
+    img = QImage(str(mp))
+    if img.isNull():
+        return None
+
+    return TrackMap(
+        track=base.name, layout=layout_name, png=mp, ini=ini,
+        width_px=img.width(), height_px=img.height(),
+        x_offset=prm.get("X_OFFSET", 0.0),
+        z_offset=prm.get("Z_OFFSET", 0.0),
+        scale=prm.get("SCALE_FACTOR", 1.0) or 1.0,
+        source=source,
+    )
+
+
+def score_map(m: "TrackMap", pts_xz: np.ndarray) -> float:
+    """
+    给一张底图打分：世界坐标点落在道路带上的比例（0~1，越高越准）。
+
+    这是"底图准不准"的**客观判据** —— 不靠肉眼。做法是把点换算成像素后
+    在道路带掩码上做双线性采样，统计覆盖率均值。膨胀 2 像素是为了容忍
+    栅格化误差（2 px 在 monza 才 2.8 m，远小于赛道宽度）。
+
+    点集应该来自独立的高精度源（AI 中心线或遥测轨迹），不能用底图自己。
+    """
+    pts = np.asarray(pts_xz, dtype=float)
+    if len(pts) < 20:
+        return 0.0
+    # 抽稀，避免大图 + 多点时慢
+    if len(pts) > 3000:
+        pts = pts[:: max(1, len(pts) // 3000)]
+
+    mask = _dilated(m, 2)
+    w, h = m.width_px, m.height_px
+    px = (pts[:, 0] + m.x_offset) / m.scale
+    py = (pts[:, 1] + m.z_offset) / m.scale
+
+    x0 = np.floor(px).astype(np.int64)
+    y0 = np.floor(py).astype(np.int64)
+    fx, fy = px - x0, py - y0
+    ok = (x0 >= 0) & (y0 >= 0) & (x0 < w - 1) & (y0 < h - 1)
+    if not ok.any():
+        return 0.0
+    x0c = np.clip(x0, 0, w - 2)
+    y0c = np.clip(y0, 0, h - 2)
+    mf = mask.astype(np.float32)
+    v = (mf[y0c, x0c] * (1 - fx) * (1 - fy)
+         + mf[y0c, x0c + 1] * fx * (1 - fy)
+         + mf[y0c + 1, x0c] * (1 - fx) * fy
+         + mf[y0c + 1, x0c + 1] * fx * fy)
+    v = np.where(ok, v, 0.0)
+    return float(v.mean())
+
+
+def _dilated(m: "TrackMap", it: int) -> np.ndarray:
+    """道路带掩码按 4 邻域膨胀 it 次（缓存）。"""
+    key = f"_dil{it}"
+    cache = m.__dict__.setdefault("_dcache", {})
+    if key in cache:
+        return cache[key]
+    mask = m.road_mask().copy()
+    for _ in range(it):
+        p = np.zeros_like(mask)
+        p[1:, :] |= mask[:-1, :]
+        p[:-1, :] |= mask[1:, :]
+        p[:, 1:] |= mask[:, :-1]
+        p[:, :-1] |= mask[:, 1:]
+        mask = p | mask
+    cache[key] = mask
+    return mask
+
+
+def find_map(track: str, layout: str = "",
+             ref_points: np.ndarray | None = None) -> TrackMap | None:
+    """
+    找某赛道某布局的地图。找不到返回 None。
+
+    目录结构：`content/tracks/<track>/<layout>/map.png` + `data/map.ini`
+    老赛道可能直接放在 `content/tracks/<track>/` 下。
+
+    **候选择优**（2026-12-04 新增）
+    ------------------------------
+    同一个赛道可能有不止一张底图，而且它们不一定都对得上实际路面。
+    实测 lasvegas23：布局目录的 map.png 是作者手画的示意图，在
+    ncp 0.04~0.12 / 0.24~0.40 两段偏离真实路面 20~64 px；而赛道根目录的
+    `gen_map.png`（AC 从路面 mesh 生成）只有 1~21 px。
+
+    所以不能"按目录优先级取第一个"，而要**逐个候选打分取最优**：
+
+    | 候选 | 来源 | 先验 |
+    |---|---|---|
+    | `gen_map.png` + `gen_map.ini` | AC 从路面 mesh 生成 | 最可信 |
+    | `<layout>/map.png` + `data/map.ini` | 作者提供的布局图 | 次之 |
+    | `map.png` + `data/map.ini` | 赛道根目录的通用图 | 兜底 |
+
+    `ref_points` 是独立的高精度参照点（AI 中心线或遥测轨迹的 (x,z)）。
+    给了就按 `score_map()` 择优；没给就退回先验顺序 —— 因为**不能拿
+    底图自己的几何给自己打分**，那样永远选第一张。
+
+    **注意**：只有候选数 >1 时才需要 `ref_points`；单候选直接返回。
     """
     root_dir = ac_tracks_dir()
     if root_dir is None:
@@ -343,37 +532,67 @@ def find_map(track: str, layout: str = "") -> TrackMap | None:
     if not base.exists():
         return None
 
-    cands: list[tuple[str, Path]] = []
-    if layout:
-        cands.append((layout, base / layout))
-    cands.append(("", base))
+    cands: list[TrackMap] = []
+    for source, layout_name, d in _candidate_dirs(base, layout):
+        m = _open_map(base, source, layout_name, d)
+        if m is not None:
+            cands.append(m)
 
-    for name, d in cands:
-        mp, ini = d / "map.png", d / "data" / "map.ini"
-        if not (mp.exists() and ini.exists()):
-            continue
-        try:
-            cp = configparser.ConfigParser()
-            cp.read(ini, encoding="utf-8")
-            prm = {k.upper(): float(v) for k, v in cp["PARAMETERS"].items()}
-        except Exception:
-            continue
+    if not cands:
+        return None
+    if len(cands) == 1:
+        return cands[0]
 
-        from PySide6.QtGui import QImage
-        from PySide6.QtWidgets import QApplication
-        QApplication.instance() or QApplication([])
-        img = QImage(str(mp))
-        if img.isNull():
-            continue
+    # 多候选：有参照点就打分择优，否则按先验顺序（gen → layout → root）
+    if ref_points is not None and len(np.asarray(ref_points)) >= 20:
+        scored = [(score_map(m, ref_points), i, m) for i, m in enumerate(cands)]
+        scored.sort(key=lambda t: (-t[0], t[1]))
+        best_score, _, best = scored[0]
+        # 记录所有候选得分，便于诊断（挂在对象上，不参与比较）
+        best.__dict__["scores"] = [(m.source, s) for s, _, m in scored]
+        if best_score <= 0.0:
+            # 所有候选都打不出分（参照点全出界）→ 退回先验顺序
+            return cands[0]
+        return best
+    return cands[0]
 
-        return TrackMap(
-            track=track, layout=name, png=mp, ini=ini,
-            width_px=img.width(), height_px=img.height(),
-            x_offset=prm.get("X_OFFSET", 0.0),
-            z_offset=prm.get("Z_OFFSET", 0.0),
-            scale=prm.get("SCALE_FACTOR", 1.0) or 1.0,
-        )
-    return None
+
+def ref_points_for_session(sess) -> np.ndarray | None:
+    """
+    给底图择优用的参照点：优先 AI 中心线，其次遥测轨迹。
+
+    AI 线是 float32 全精度世界坐标，不受采样影响，最适合当"真值"；
+    没有 AI 线时才用轨迹（轨迹是车手实际走线，本身有横向偏移，
+    但仍然足以区分"差 60 px"和"差 5 px"这两种情况）。
+    """
+    if sess is None:
+        return None
+    # ① AI 中心线
+    try:
+        from .ai_line import ai_line_for_session
+        ai = ai_line_for_session(sess)
+        if ai is not None and ai.n >= 20:
+            return ai.xz
+    except Exception:
+        pass
+    # ② 遥测轨迹
+    pts = []
+    for lap in (getattr(sess, "laps", None) or []):
+        for f in lap.frames[::4]:
+            pts.append((f.x, f.z))
+    return np.asarray(pts, dtype=float) if len(pts) >= 20 else None
+
+
+def map_source_label(m: "TrackMap") -> str:
+    """底图来源的中文短标签，用于界面标题与诊断。"""
+    s = m.source or ""
+    if s == "gen":
+        return "AC生成"
+    if s == "root":
+        return "赛道根图"
+    if s.startswith("layout:"):
+        return "布局图"
+    return s or "未知"
 
 
 def available_tracks() -> list[str]:
@@ -392,10 +611,11 @@ def available_tracks() -> list[str]:
 
 
 def track_map_for_session(sess) -> "TrackMap | None":
-    """由 Session 的 static 信息找对应地图。"""
+    """由 Session 的 static 信息找对应地图（多候选时按 AI 线/轨迹择优）。"""
     if sess is None or sess.static is None:
         return None
-    return find_map(sess.static.track, sess.static.trackConfiguration)
+    return find_map(sess.static.track, sess.static.trackConfiguration,
+                    ref_points=ref_points_for_session(sess))
 
 
 def lap_boundaries(m: "TrackMap", lap, step: int = 5) -> list[tuple]:
@@ -421,8 +641,26 @@ def lap_boundaries(m: "TrackMap", lap, step: int = 5) -> list[tuple]:
     return out
 
 
-def map_to_qimage(m: TrackMap, dark_bg: str = "#12161c",
-                  line_color: str = "#a8b2c4") -> object:
+def _mask_edge(mask: np.ndarray, width_px: int = 2) -> np.ndarray:
+    """
+    由实心掩码求"边缘带"：mask 减去自身腐蚀 width_px 次。
+
+    用于没有描边的底图（gen_map）。纯 numpy，不用 scipy
+    （本项目不依赖 scipy）。
+    """
+    core = mask.copy()
+    for _ in range(max(1, width_px)):
+        p = core.copy()
+        p[1:, :] &= core[:-1, :]
+        p[:-1, :] &= core[1:, :]
+        p[:, 1:] &= core[:, :-1]
+        p[:, :-1] &= core[:, 1:]
+        core = p
+    return mask & ~core
+
+
+def map_to_qimage(m: TrackMap, dark_bg: str | None = None,
+                  line_color: str | None = None) -> object:
     """
     把地图转成适合深色界面的底图 QImage。
 
@@ -435,8 +673,38 @@ def map_to_qimage(m: TrackMap, dark_bg: str = "#12161c",
       - 透明区 → 深色背景
 
     用 numpy 批量处理而不是逐像素 drawPoint —— 大图逐点 QPainter 要几秒。
+
+    **两种底图的画法不同，要自适应**（2026-12-04 实测）：
+      - `map.png`：透明底 + **深色描边** + 白色路面 → 描边本身就是边界
+      - `gen_map.png`：透明底 + **整块实心白路面、没有描边**
+        （lasvegas23 实测 59772 个不透明像素里只有 146 个是暗的）
+    对 gen_map 若照搬"深色=边线"，边界一条也画不出来，整条赛道变成
+    一片糊掉的暗色块。所以深色像素太少时，**从实心路面反推边界**：
+    用道路带的形态学边缘（路面减去腐蚀后的路面）当边线。
+
+    **配色跟随主题**（2026-12-05 加浅色主题）：不传参数时按当前主题
+    （`ui.theme.C`）取 `map_bg` / `map_line` / `map_pave` / `map_dim`。
+    浅色下必须是"浅底 + 深边线"，照搬深色那套会在白面板上糊成一块黑。
+    缓存键要带上主题，否则切主题后仍复用旧图（`track_panel` 已处理）。
     """
     from PySide6.QtGui import QImage
+
+    # 主题配色（调用方传了就用传入值；不传则读当前色板）
+    dim = 0.72
+    try:
+        from ui.theme import C as _C
+        if dark_bg is None:
+            dark_bg = _C.get("map_bg", "#12161c")
+        if line_color is None:
+            line_color = _C.get("map_line", "#a8b2c4")
+        _pave_hex = _C.get("map_pave", "#2e3848")
+        dim = float(_C.get("map_dim", 0.72))
+    except Exception:
+        if dark_bg is None:
+            dark_bg = "#12161c"
+        if line_color is None:
+            line_color = "#a8b2c4"
+        _pave_hex = "#2e3848"
 
     src = QImage(str(m.png)).convertToFormat(QImage.Format_RGBA8888)
     w, h = src.width(), src.height()
@@ -456,13 +724,21 @@ def map_to_qimage(m: TrackMap, dark_bg: str = "#12161c",
     is_pave = (mn > 200) & opaque                        # 白色路面
     is_color = ((mx - mn) >= 40) & opaque                # 彩色路缘石
 
+    # gen_map 这类"实心路面无描边"的图：深色像素占比极低 → 自己求边界
+    n_op = int(opaque.sum())
+    _derived_edge = False
+    if n_op > 0 and int(is_line.sum()) < max(64, n_op * 0.02):
+        is_line = _mask_edge(opaque, width_px=2) & opaque
+        is_pave = opaque & ~is_line
+        _derived_edge = True
+
     def rgb(hexstr: str) -> tuple[int, int, int]:
         hs = hexstr.lstrip("#")
         return int(hs[0:2], 16), int(hs[2:4], 16), int(hs[4:6], 16)
 
     bg = rgb(dark_bg)
     fg = rgb(line_color)
-    pave = (0x2e, 0x38, 0x48)        # 路面：比背景亮、比边线暗
+    pave = rgb(_pave_hex)            # 路面：介于背景与边线之间的亮度
 
     out = np.empty((h, w, 4), dtype=np.uint8)
     out[:, :, 0] = bg[0]
@@ -470,19 +746,24 @@ def map_to_qimage(m: TrackMap, dark_bg: str = "#12161c",
     out[:, :, 2] = bg[2]
     out[:, :, 3] = 255
 
-    # 边界线：加粗一圈（8 邻域膨胀），否则 1~2px 细线在缩放下几乎看不见
-    thick = is_line.copy()
-    for oy in (-1, 0, 1):
-        for ox in (-1, 0, 1):
-            if ox == 0 and oy == 0:
-                continue
-            shifted = np.zeros_like(is_line)
-            ys = slice(max(0, oy), h + min(0, oy))
-            yd = slice(max(0, -oy), h + min(0, -oy))
-            xs = slice(max(0, ox), w + min(0, ox))
-            xd = slice(max(0, -ox), w + min(0, -ox))
-            shifted[yd, xd] = is_line[ys, xs]
-            thick |= shifted
+    # 边界线：加粗一圈（8 邻域膨胀），否则 1~2px 细线在缩放下几乎看不见。
+    # 自己求出来的边缘（gen_map 那类）本身已有 2px 宽，不再膨胀 ——
+    # 再膨胀会让 635x1024 这种小图上的赛道被边线吃掉一半。
+    if _derived_edge:
+        thick = is_line.copy()
+    else:
+        thick = is_line.copy()
+        for oy in (-1, 0, 1):
+            for ox in (-1, 0, 1):
+                if ox == 0 and oy == 0:
+                    continue
+                shifted = np.zeros_like(is_line)
+                ys = slice(max(0, oy), h + min(0, oy))
+                yd = slice(max(0, -oy), h + min(0, -oy))
+                xs = slice(max(0, ox), w + min(0, ox))
+                xd = slice(max(0, -ox), w + min(0, -ox))
+                shifted[yd, xd] = is_line[ys, xs]
+                thick |= shifted
 
     # 路面填充 = 道路带 减去 边界线，**再按膨胀后的边线向内收一圈**，
     # 这样两条边线之间留出的路面宽度就是真实的赛道宽度（不是被线吃掉的宽度）。
@@ -498,9 +779,10 @@ def map_to_qimage(m: TrackMap, dark_bg: str = "#12161c",
     out[:, :, 1][thick] = fg[1]
     out[:, :, 2][thick] = fg[2]
 
-    # 彩色斑块（路缘石）保留原色但压暗
-    for ch, k in ((0, 0.72), (1, 0.72), (2, 0.72)):
-        out[:, :, ch][is_color] = (arr[:, :, ch][is_color] * k).astype(np.uint8)
+    # 彩色斑块（路缘石）保留原色，按主题压暗（深色下要压暗，浅色下保持）
+    for ch in (0, 1, 2):
+        out[:, :, ch][is_color] = np.clip(
+            arr[:, :, ch][is_color] * dim, 0, 255).astype(np.uint8)
 
     out = np.ascontiguousarray(out)
     img = QImage(out.data, w, h, w * 4, QImage.Format_RGBA8888)

@@ -24,12 +24,9 @@ from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
-from .theme import C, COL_HIST, COL_SESS, COL_SLOW
+from .theme import C
 
 UI_FONT = "Microsoft YaHei UI"
-
-# 每段底色（无历史值时的中性色）
-NEUTRAL = "#2b3350"
 
 
 class MiniSectorBar(QWidget):
@@ -160,14 +157,14 @@ class MiniSectorBar(QWidget):
         return x0 + (val - v0) / (v1 - v0) * w
 
     def _seg_color(self, delta: float | None) -> QColor:
-        """与 S1/S2/S3 同一套成绩色语义。"""
+        """与 S1/S2/S3 同一套成绩色语义（从 C 取，切主题后跟着变）。"""
         if delta is None:
-            return QColor(NEUTRAL)
+            return QColor(C["seg_neutral"])
         if delta < -0.0005:
-            return QColor(COL_HIST)      # 紫：比历史快
+            return QColor(C["col_hist"])      # 紫：比历史快
         if delta > 0.0005:
-            return QColor(COL_SLOW)      # 黄：更慢
-        return QColor(COL_SESS)          # 绿：持平
+            return QColor(C["col_slow"])      # 黄：更慢
+        return QColor(C["col_sess"])          # 绿：持平
 
     # ------------------------------------------------------------ 绘制
     def paintEvent(self, ev) -> None:                       # noqa: N802

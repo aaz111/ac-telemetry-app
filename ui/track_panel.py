@@ -24,7 +24,8 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QHBoxLayout, QLabel,
 
 from core.session import Lap, Session, fmt_laptime
 from .common import quantize_colors
-from .qt_plots import (_ColorBar, _PlotBox, _brush, _empty_hint, _hide_hint,
+from .qt_plots import (apply_plot_theme, refresh_pg_config, _ColorBar,
+                       _PlotBox, _brush, _empty_hint, _hide_hint,
                        _pen, _set_left_label, _speed_scatter, _style_plot,
                        turbo)
 from .theme import C, LAP_COLORS
@@ -49,7 +50,7 @@ class TrackPanel(QWidget):
         bar = QHBoxLayout()
         bar.setSpacing(8)
         t = QLabel("模式")
-        t.setStyleSheet(f"color:{C['text_dim']};font-size:8pt;")
+        t.setObjectName("Dim")
         bar.addWidget(t)
 
         self.cmb_mode = QComboBox()
@@ -60,14 +61,15 @@ class TrackPanel(QWidget):
 
         # 边界距离叠加（需要 AC 赛道地图）
         self.chk_boundary = QCheckBox("显示边界距离")
-        self.chk_boundary.setStyleSheet(
-            f"color:{C['text_dim']};font-size:8pt;")
+        self.chk_boundary.setObjectName("Dim")
+        self.chk_boundary.setStyleSheet("")
         self.chk_boundary.toggled.connect(self._on_mode)
         bar.addWidget(self.chk_boundary)
 
         # AI 中心线（高精度矢量，来自 ai/fast_lane.ai）
         self.chk_ai = QCheckBox("AI 中心线")
-        self.chk_ai.setStyleSheet(f"color:{C['text_dim']};font-size:8pt;")
+        self.chk_ai.setObjectName("Dim")
+        self.chk_ai.setStyleSheet("")
         self.chk_ai.setToolTip(
             "叠加 AC 的 ai/fast_lane.ai 中心线（float32 全精度世界坐标，\n"
             "点间距约 1.5 m）。用于对比实际走线与理想线，\n"
@@ -77,7 +79,7 @@ class TrackPanel(QWidget):
 
         self.lbl_legend = QLabel("")
         self.lbl_legend.setTextFormat(Qt.RichText)
-        self.lbl_legend.setStyleSheet("font-size:7pt;")
+        self.lbl_legend.setObjectName("Legend")
         bar.addWidget(self.lbl_legend)
         bar.addStretch(1)
         lay.addLayout(bar)
@@ -85,13 +87,14 @@ class TrackPanel(QWidget):
         row = QHBoxLayout()
         row.setSpacing(4)
         self.glw = pg.GraphicsLayoutWidget()
+        apply_plot_theme(self.glw)
         row.addWidget(self.glw, 1)
         self.cbar = _ColorBar("km/h")
         row.addWidget(self.cbar, 0)
         lay.addLayout(row, 1)
 
         self._info = QLabel("")
-        self._info.setStyleSheet(f"color:{C['text_dim']};font-size:8pt;")
+        self._info.setObjectName("PlotHint")
         lay.addWidget(self._info)
 
         self._pi = None
@@ -103,6 +106,27 @@ class TrackPanel(QWidget):
         self._use_map = True         # 是否启用地图底图
         self._ai = None              # AILine，高精度矢量中心线
         self.draw(None, [])
+
+    def restyle(self) -> None:
+        """
+        主题切换后重绘。
+
+        除了坐标轴颜色，**地图底图也要重做** —— `map_to_qimage()` 按当前
+        主题配色（浅色是"浅底深线"，深色是"深底亮线"），缓存键里带了
+        主题标识，所以这里清掉旧调用就能拿到新图。
+        散点大小也依赖"有没有底图"，重绘走完整 `draw()` 顺带处理。
+        """
+        t = getattr(self, "_info", None)
+        if t is not None:
+            t.setObjectName("PlotHint")
+            t.setStyleSheet("")
+        self.lbl_legend.setObjectName("Legend")
+        self.lbl_legend.setStyleSheet("")
+        refresh_pg_config()
+        apply_plot_theme(self.glw)
+        self.draw(getattr(self, "_sess", None), getattr(self, "_laps", []))
+        apply_plot_theme(self.glw)
+        self.update()
 
     def _on_mode(self, _txt: str) -> None:
         if self._sess is not None:
@@ -143,20 +167,27 @@ class TrackPanel(QWidget):
             self._draw_diff(laps)
 
     def _load_map(self, sess: Session) -> None:
-        """加载并缓存当前赛道的地图底图。"""
+        """加载并缓存当前赛道的地图底图（多候选时按 AI 线/轨迹择优）。"""
         self._tmap = None
         self._map_img = None
         if not self._use_map:
             return
         try:
-            from core.track_map import find_map, map_to_qimage
-            m = find_map(sess.static.track, sess.static.trackConfiguration)
+            from core.track_map import (find_map, map_to_qimage,
+                                        ref_points_for_session)
+            m = find_map(sess.static.track, sess.static.trackConfiguration,
+                         ref_points=ref_points_for_session(sess))
             if m is None:
                 return
             self._tmap = m
             if not hasattr(self, "_map_cache") or self._map_cache is None:
                 self._map_cache = {}
-            key = f"{m.track}|{m.layout}"
+            # 缓存键要带 source（同赛道不同候选是不同底图）
+            # **还要带主题**：map_to_qimage 按当前主题配色，浅色/深色
+            # 是两张完全不同的图，不区分的话切主题后仍显示旧配色的底图。
+            from .theme import effective_light
+            key = (f"{m.track}|{m.layout}|{m.source}"
+                   f"|{'light' if effective_light() else 'dark'}")
             if key not in self._map_cache:
                 self._map_cache[key] = map_to_qimage(m)
             self._map_img = self._map_cache[key]
@@ -271,7 +302,14 @@ class TrackPanel(QWidget):
         self.cbar.setVisible(True)
 
         self._mark(u[0], v[0], "o", C["gas"], "起点")
-        self._mark(u[-1], v[-1], "s", C["brake"], "终点")
+        # **终点要用游戏终点线，不能用"这一圈数据的最后一帧"**
+        # （2026-12-04 修）。起终点不重合的赛道上两者完全不同：
+        # 纽北 touristenfahrten 的终点线在 ncp≈0.869，而一圈数据的
+        # 末帧可能停在 ncp 0.92（用户截图里"终点"标在了赛道中段）。
+        #
+        # 权威位置就是跨线那一帧：`completedLaps` 递增处、或末帧已到线。
+        self._mark_lap_finish(fs, u, v)
+
         i_max = int(np.argmax(kmh))
         self._mark(u[i_max], v[i_max], "t", C["speed"], "最高速")
         mov = np.where(kmh > 10)[0]
@@ -509,7 +547,9 @@ class TrackPanel(QWidget):
         """标题后缀：说明当前用了哪些几何源，便于分辨看到的是什么。"""
         parts = []
         if self._tmap is not None:
-            parts.append(f"地图底图 {self._tmap.scale:.2g}m/px")
+            m = self._tmap
+            from core.track_map import map_source_label
+            parts.append(f"地图底图 {m.scale:.2g}m/px·{map_source_label(m)}")
         if self._ai is not None:
             parts.append(f"AI 中心线 {self._ai.median_spacing():.2g}m/点")
         return f"（{' + '.join(parts)}）" if parts else ""
@@ -581,6 +621,44 @@ class TrackPanel(QWidget):
         if n < 5:
             return None
         return float(np.mean(np.hypot(ax[:n] - bx[:n], az[:n] - bz[:n])))
+
+    def _mark_lap_finish(self, fs, u, v) -> None:
+        """
+        标出**游戏终点线**的位置。
+
+        **为什么不能用 `u[-1], v[-1]`**（2026-12-04 用户指出）
+        ----------------------------------------------------
+        那是"这一圈数据的最后一帧"，不是终点线。起终点不重合的赛道上
+        两者差得很远：
+
+        纽北 touristenfahrten 实测：
+          - 游戏终点线在 ncp ≈ **0.8691**（`completedLaps` 递增处）
+          - 一圈数据的末帧可能停在 ncp 0.92 甚至更后
+
+        用户截图里"终点"标在了赛道中段，就是这个原因 ——
+        那个位置其实是数据截断处，不是终点线。
+
+        **判定顺序**：
+          1. 本圈内 `completedLaps` 递增的位置（跨线那一帧）
+          2. 没有递增（末段已到线但没采到 cl 更新）→ 用末帧
+          3. 两者都没有 → 不标终点（老存档、无游戏计时）
+        """
+        n = min(len(fs), len(u))
+        if n < 2:
+            return
+        # ① 本圈内 completedLaps 递增处
+        for i in range(n - 1):
+            a, b = fs[i].completedLaps, fs[i + 1].completedLaps
+            if a >= 0 and b >= 0 and b > a:
+                self._mark(float(u[i]), float(v[i]), "s", C["brake"], "终点")
+                return
+        # ② 没递增：这一圈在终点线附近结束了（采集停止，只差 cl 那一帧）
+        #    用末帧。它和首帧几乎重合（实测圈3 首末距离 4.7 m），
+        #    所以这就是真实的终点线位置。
+        cl = [f.completedLaps for f in fs[:n] if f.completedLaps >= 0]
+        if not cl:
+            return                      # 老存档：没有游戏计时，不猜
+        self._mark(float(u[n - 1]), float(v[n - 1]), "s", C["brake"], "终点")
 
     def _mark(self, px: float, py: float, symbol: str, color: str,
               label: str, size: int = 11) -> None:

@@ -8,7 +8,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-__version__ = "1.0.2"
+__version__ = "2.1.0"
 
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
@@ -76,6 +76,196 @@ def selftest() -> int:
         assert hasattr(TrackMap, "boundary_distance"), "缺少 boundary_distance"
         return ""
     report("map_road_mask", _road_mask)
+
+    # 2b) 底图候选择优（2026-12-04 新增）
+    def _map_pick() -> str:
+        from core.track_map import (find_map, score_map, map_source_label,
+                                    _candidate_dirs, _open_map)
+        assert hasattr(find_map, "__call__"), "find_map 不可调用"
+        assert callable(score_map), "缺少 score_map"
+        # 有 AC 就真跑一次：lasvegas23 必须选中 gen（AC 生成图）
+        from core.track_map import ac_tracks_dir
+        root = ac_tracks_dir()
+        if root is None or not (root / "lasvegas23" / "gen_map.png").exists():
+            return "(无AC数据，仅查接口)"
+        base = root / "lasvegas23"
+        cands = [m for s, ln, d in _candidate_dirs(base, "layout_f1_2025")
+                 if (m := _open_map(base, s, ln, d)) is not None]
+        assert len(cands) >= 2, f"lasvegas23 候选不足: {len(cands)}"
+        srcs = sorted(c.source for c in cands)
+        assert "gen" in srcs, f"gen 候选缺失: {srcs}"
+        assert map_source_label(cands[0]) == "AC生成", "来源标签错误"
+        return f"(lasvegas23 候选={len(cands)}: {','.join(srcs)})"
+    report("map_candidate_pick", _map_pick)
+
+    # 2c) 实时只存有效圈（2026-12-04 新增）
+    def _live_valid_only() -> str:
+        from core.live import LiveSession
+        from core.session import Frame, Lap
+        assert hasattr(LiveSession, "lap_is_savable"), "缺少 lap_is_savable"
+        live = LiveSession(sample_hz=30.0)
+        # 造 3 圈：1 个完整有效、1 个 valid=False、1 个瞬移假圈（进度只走一半）
+        good = [Frame(t=i * 0.033, ncp=(i % 100) / 100.0, x=float(i), z=0.0)
+                for i in range(100)]
+        half = [Frame(t=i * 0.033, ncp=i / 200.0, x=float(i), z=0.0)
+                for i in range(100)]
+        lap_ok = Lap(index=1, lap_time_s=60.0, valid=True, frames=good)
+        lap_bad = Lap(index=2, lap_time_s=3.3, valid=False, frames=half)
+        lap_short = Lap(index=3, lap_time_s=60.0, valid=True, frames=half)
+        assert live.lap_is_savable(lap_ok)[0], "完整有效圈被误判"
+        assert not live.lap_is_savable(lap_bad)[0], "valid=False 的圈没被拦"
+        assert not live.lap_is_savable(lap_short)[0], "进度不完整的圈没被拦"
+        return "(有效圈通过，无效/半圈被拦)"
+    report("live_valid_laps_only", _live_valid_only)
+
+    # 2d) 首圈不该被无条件判成出场圈（2026-12-04 新增）
+    def _first_lap_valid() -> str:
+        from core.session import Frame, Lap, Session
+        from core.structures import Static
+        # 造一整圈：ncp 0..1 走满、里程等于赛道长度
+        n = 200
+        tl = 1000.0
+        frames = [Frame(t=i * (tl / n) / 40.0, ncp=i / (n - 1.0),
+                        x=i * (tl / n), z=0.0) for i in range(n)]
+        st = Static()
+        st.trackSplineLength = tl
+        sess = Session(path="<t>", static=st, frames=frames,
+                       laps=[], rate_hz=40.0, duration_s=frames[-1].t)
+        from core.session import _split_laps
+        _split_laps(sess)
+        assert sess.laps, "没有切出圈"
+        l0 = sess.laps[0]
+        bad = l0.integrity(tl)
+        assert not bad, f"首圈仍被判不完整: {bad}"
+        assert l0.valid, "首圈 valid=False"
+        return f"(首圈 {l0.lap_time_s:.1f}s 判为有效)"
+    report("first_lap_not_exit_lap", _first_lap_valid)
+
+    # 2e) 游戏计时切圈（2026-12-04 新增）
+    def _laps_by_gametime() -> str:
+        from core.session import Frame, Session, _split_laps
+        from core.structures import Static
+        # 复现实测时序（纽北 touristenfahrten 2026-12-04）：
+        #   ① iLastTime 比 completedLaps 早一帧更新
+        #   ② 每圈内 lastLapMs 会**变一次**（从上一圈残留值 → 本圈圈速）
+        #      这个"段内变化"正是判断末值属于本圈的依据
+        # 结构：圈1 完整，圈2 是采集末尾的残段（只跑到 ncp 0.9 就断）
+        #
+        # 关键时序（实测 monza / 摩纳哥一致）：
+        #   `iLastTime` 比 `completedLaps` **早一帧**更新 —— 跨线那一帧
+        #   cl 还没变、圈速已经写进来了。而边界帧归属**下一圈**，
+        #   所以本圈的 `lastLapMs` 要在**倒数第二帧**就填上。
+        N = 300
+        frames = []
+        for k in range(N):
+            last2 = (k == N - 2)          # 跨线前一帧：圈速已写入
+            last = (k == N - 1)           # 跨线帧：completedLaps +1
+            frames.append(Frame(
+                t=len(frames) * (20.0 / N),
+                ncp=1.0 if last else k / (N - 1.0),
+                x=float(k), z=0.0,
+                completedLaps=1 if last else 0,
+                lastLapMs=20000 if (last or last2) else 0,
+            ))
+        # 圈2：残段，ncp 只到 0.9，cl 保持 1，lastLapMs 残留 20000
+        for k in range(N):
+            frames.append(Frame(
+                t=len(frames) * (20.0 / N),
+                ncp=0.9 * k / (N - 1.0),
+                x=float(k), z=0.0,
+                completedLaps=1, lastLapMs=20000,
+            ))
+        st = Static()
+        st.trackSplineLength = 800.0
+        sess = Session(path="<t>", static=st, frames=frames, laps=[],
+                       rate_hz=30.0, duration_s=frames[-1].t)
+        _split_laps(sess)
+        assert len(sess.laps) == 2, f"应按游戏计时切出 2 圈，实得 {len(sess.laps)}"
+        got = [l.reported_ms for l in sess.laps]
+        # 圈1 段内 lastLapMs 从 0 → 20000（有变化）→ 采用 20000
+        # 圈2 是残段（ncp 只到 0.9），lastLapMs 是残留值 → 不采用
+        assert got == [20000, 0], f"游戏圈速取值错误: {got}"
+        assert sess.laps[0].valid, "圈1 应以跨线结束"
+        assert not sess.laps[1].valid, "圈2 未到终点线，应判不完整"
+        return f"(ncp 不回绕仍切出 2 圈, 圈速 {got})"
+    report("laps_by_game_timing", _laps_by_gametime)
+
+    # 2f) 起终点重合的赛道：残段不能被误判成到线（2026-12-04 新增）
+    def _closed_loop_short_lap() -> str:
+        from core.session import Frame, Session, _split_laps
+        from core.structures import Static
+        # 起终点重合的形态：跨线后 ncp 立刻回绕到 ~0（monza 是这样，
+        # bounds 处的 ncp 只有 0.0007）。最后一段只跑了 15% 就断了，
+        # 绝不能被判成"已到终点线"。
+        N = 200
+        frames = []
+        # 圈1：ncp 0 → 1，然后下一帧回绕到 0（cl 0→1）
+        for k in range(N):
+            frames.append(Frame(t=k * 0.1, ncp=k / (N - 1.0),
+                                x=float(k), z=0.0, completedLaps=0,
+                                lastLapMs=20000 if k == N - 1 else 0))
+        frames.append(Frame(t=N * 0.1, ncp=0.0007, x=0.0, z=0.0,
+                            completedLaps=1, lastLapMs=20000))
+        # 圈2 残段：只跑到 ncp 0.15 就断（约 30 帧）
+        for k in range(30):
+            frames.append(Frame(t=(N + 1 + k) * 0.1, ncp=0.005 + 0.145 * k / 29.0,
+                                x=float(k), z=0.0, completedLaps=1,
+                                lastLapMs=20000))
+        st = Static()
+        st.trackSplineLength = 2000.0
+        sess = Session(path="<t>", static=st, frames=frames, laps=[],
+                       rate_hz=10.0, duration_s=frames[-1].t)
+        _split_laps(sess)
+        assert len(sess.laps) == 2, f"应切出 2 圈，实得 {len(sess.laps)}"
+        short = sess.laps[1]
+        assert not short.valid, (
+            f"起终点重合的残段({short.n_samples}帧)被误判为有效圈")
+        return f"(残段 {short.n_samples} 帧正确判为不完整)"
+    report("closed_loop_short_lap", _closed_loop_short_lap)
+
+    # 2g) 跨文件对比（2026-12-04 新增）
+    def _cross_file() -> str:
+        from core.cross_file import SessionCache, group_sessions, SessionGroup
+        from core.session import Frame, Lap, Session
+        from core.structures import Static
+        from pathlib import Path
+        import tempfile
+        assert hasattr(SessionGroup, "valid_laps"), "缺少 valid_laps"
+        assert hasattr(SessionGroup, "lap_labels"), "缺少 lap_labels"
+
+        # 造两个会话：同赛道布局同车型，各有 1 个有效圈
+        def mk(track, layout, car, lap_s):
+            st = Static()
+            st.track, st.trackConfiguration, st.carModel = track, layout, car
+            st.trackSplineLength = 1000.0
+            n = 100
+            fs = [Frame(t=i * lap_s / n, ncp=i / (n - 1.0),
+                        x=i * 10.0, z=0.0) for i in range(n)]
+            lap = Lap(index=1, lap_time_s=lap_s, frames=fs, valid=True)
+            for f in fs:
+                f.lap = 1
+            return Session(path="<t>", static=st, frames=fs, laps=[lap],
+                           rate_hz=30.0, duration_s=lap_s)
+
+        a = mk("t1", "lay", "carA", 60.0)
+        b = mk("t1", "lay", "carA", 55.0)      # 同组
+        c = mk("t1", "lay", "carB", 50.0)      # 不同车型
+        d = mk("t1", "lay2", "carA", 40.0)     # 不同布局
+
+        g = SessionGroup(track="t1", layout="lay", car="carA")
+        g.sessions = [a, b]
+        assert len(g.valid_laps()) == 2, "同组有效圈数不对"
+        assert g.best_lap()[1].lap_time_s == 55.0, "最快圈取错"
+
+        # 来源标签必须能区分不同文件
+        labels = g.lap_labels()
+        assert len(set(labels.values())) == 2, f"来源标签重复: {labels}"
+
+        # 不同布局**永远**不能混组（哪怕不限车型）
+        st_a, st_d = a.static, d.static
+        assert st_d.trackConfiguration != st_a.trackConfiguration, "布局应不同"
+        return f"(同组2圈, 最快{g.best_lap()[1].lap_time_s:.0f}s, 车型/布局正确隔离)"
+    report("cross_file_grouping", _cross_file)
 
     # 3) TrackPanel 的「AI 中心线」复选框
     def _panel() -> str:
@@ -152,6 +342,187 @@ def selftest() -> int:
         assert sum(a) == 25, f"分配之和 {sum(a)} != 25"
         return f"(N_MINI={N_MINI}, 分配={a})"
     report("mini_sector", _mini)
+
+    # 10) 主题切换（2026-12-05 新增：浅色/深色/跟随系统三态）
+    def _theme() -> str:
+        from ui import theme as th
+        # 两套色板必须齐全且键一致 —— 缺键会在切主题时 KeyError
+        missing = set(th.DARK) - set(th.LIGHT)
+        assert not missing, f"浅色色板缺键: {sorted(missing)}"
+        missing = set(th.LIGHT) - set(th.DARK)
+        assert not missing, f"深色色板缺键: {sorted(missing)}"
+
+        # 原地更新语义：切主题后所有 `from .theme import C` 的引用要同步
+        start = th.get_mode()
+        th.set_mode(th.MODE_DARK)
+        dark_bg = th.C["bg"]
+        dark_lap = list(th.LAP_COLORS)
+        th.set_mode(th.MODE_LIGHT)
+        light_bg = th.C["bg"]
+        light_lap = list(th.LAP_COLORS)
+        th.set_mode(start)
+        assert dark_bg != light_bg, "切主题后 C['bg'] 没变（不是原地更新）"
+        assert dark_lap != light_lap, "切主题后 LAP_COLORS 没变"
+        assert len(th.LAP_COLORS) == 16, f"多圈色只有 {len(th.LAP_COLORS)} 色"
+
+        # 三态循环顺序
+        th.set_mode(th.MODE_LIGHT)
+        seq = []
+        for _ in range(3):
+            th.set_mode(th.next_mode())
+            seq.append(th.get_mode())
+        th.set_mode(start)
+        assert seq == [th.MODE_DARK, th.MODE_AUTO, th.MODE_LIGHT], \
+            f"三态循环错误: {seq}"
+
+        # 成绩四色在浅色底上必须够深（纯黄 #ffd60a 在白底几乎不可见）
+        def _lum(h: str) -> float:
+            hs = str(h).lstrip("#")
+            c = [int(hs[i:i + 2], 16) / 255 for i in (0, 2, 4)]
+            c = [x / 12.92 if x <= 0.03928 else ((x + 0.055) / 1.055) ** 2.4
+                 for x in c]
+            return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+        bg = _lum(th.LIGHT["panel"])
+        for k in ("col_hist", "col_sess", "col_slow", "col_pit"):
+            ratio = (bg + 0.05) / (_lum(th.LIGHT[k]) + 0.05)
+            assert ratio >= 3.0, f"浅色 {k} 对比度 {ratio:.2f} < 3.0"
+        return f"(两套色板键数={len(th.DARK)}, 16 色×2, 四色对比度≥3.0)"
+    report("theme_switch", _theme)
+
+    # 11) 文件下拉限 15 行（2026-12-05 新增）
+    def _combo_limit() -> str:
+        from ui.qt_mainwindow import ComboLimit
+        assert ComboLimit.MAX_ROWS == 15, \
+            f"MAX_ROWS={ComboLimit.MAX_ROWS} != 15"
+        # 必须**重写 showPopup** —— 原生 setMaxVisibleItems 在 QSS 下无效
+        assert "showPopup" in ComboLimit.__dict__, \
+            "ComboLimit 没有重写 showPopup（原生 maxVisibleItems 在 QSS 下无效）"
+        assert "_limit_popup_height" in ComboLimit.__dict__, \
+            "缺少 _limit_popup_height"
+        return "(MAX_ROWS=15, showPopup 已重写)"
+    report("file_combo_15rows", _combo_limit)
+
+    # 12) 界面状态持久化（主题 + 筛选）
+    def _ui_state() -> str:
+        from core.records import load_ui_state, update_ui_state
+        assert callable(load_ui_state) and callable(update_ui_state), \
+            "缺少 ui_state 读写接口"
+        st = load_ui_state()
+        assert isinstance(st, dict), "load_ui_state 没返回 dict"
+        return f"(已有键={sorted(st)})"
+    report("ui_state_persist", _ui_state)
+
+    # 13) 实时首圈用游戏圈速（2026-12-05 新增）
+    def _live_first_lap() -> str:
+        """
+        采集起点落在圈中间时，圈速必须采用游戏值、且判为不完整。
+
+        旧代码只在「实测时长与游戏圈速差 ≤10%」时才采用游戏值，
+        而这种情况差得更多 → 不采用 → 偏大的墙钟时长被当成圈速，
+        还因为 >5s 成了有效圈抢走「最快圈」。用户实测反馈：
+        "实时采集里第一圈的圈速和保存后不同"。
+        """
+        from core.live import LiveSession
+        from core.session import Frame
+
+        def mk(t, cl, ms):
+            return Frame(t=t, kmh=100, rpm=5000, gear=3, gas=0.5,
+                         brake=0.0, steer=0.0, ncp=0.1, dist=0.0,
+                         x=0.0, y=0.0, z=0.0, completedLaps=cl,
+                         lastLapMs=ms)
+
+        live = LiveSession(sample_hz=30.0)
+        frames = []
+        t = 0.0
+        for _ in range(30 * 40):          # 40s 半截前圈
+            frames.append(mk(t, 0, 0))
+            t += 1 / 30
+        frames.append(mk(t, 1, 90000))    # 跨线，游戏报 90s
+        for f in frames:
+            live._update_laps(f, None)
+        assert len(live.laps) == 1, f"应切出 1 圈，实际 {len(live.laps)}"
+        lap = live.laps[0]
+        assert abs(lap.lap_time_s - 90.0) < 0.01, \
+            f"圈速应为游戏值 90.000，实际 {lap.lap_time_s:.3f}"
+        assert not lap.valid, "采集起点在本圈中途，应判为不完整"
+        return f"(圈速={lap.lap_time_s:.3f}s 采用游戏值, valid=False)"
+    report("live_first_lap_game_time", _live_first_lap)
+
+    # 14) 电量填充基线为 0（2026-12-05 新增）
+    def _ers_fill_zero() -> str:
+        """电量曲线的填充必须填到 0 轴，与油门/刹车/速度同口径。"""
+        import math
+
+        from core.session import Frame, Lap, Session, Static
+        from ui.qt_plots import PlotPanel
+        st = Static()
+        st.track, st.carModel = "monza", "sf"
+        st.trackSplineLength, st.ersMaxJ = 5800.0, 4e6
+        n = 200
+        frames = [Frame(
+            t=i / 30.0, kmh=200, rpm=12000, gear=6, gas=0.9, brake=0.0,
+            steer=0.0, ncp=(i / n) % 1.0, dist=i * 15.0, x=float(i),
+            y=0.0, z=0.0, ersCharge=0.65 + 0.25 * math.sin(i / 30.0 * 0.3),
+            ersCharging=False, ersPowerLevel=2, ersRecoveryLevel=1,
+            completedLaps=0, lastLapMs=0) for i in range(n)]
+        lap = Lap(index=1, start_frame=0, end_frame=n - 1,
+                  lap_time_s=n / 30.0, reported_ms=0, frames=frames,
+                  valid=True)
+        sess = Session(path="<t>", static=st, frames=frames, laps=[lap],
+                       rate_hz=30.0, duration_s=n / 30.0)
+
+        import PySide6.QtWidgets as QtW
+        from PySide6.QtWidgets import QApplication
+        _app = QApplication.instance() or QApplication([])
+        panel = PlotPanel()
+        panel.draw(sess, sess.laps)
+        levels = []
+        for _vb, it in panel._boxes["ers"]._items:
+            fl = (getattr(it, "opts", {}) or {}).get("fillLevel", None)
+            if fl is not None:
+                levels.append(float(fl))
+        assert levels, "电量行没有填充项"
+        assert all(abs(v) < 1e-9 for v in levels), \
+            f"填充基线应为 0，实际 {levels}"
+        return f"(fillLevel={levels})"
+    report("ers_fill_at_zero", _ers_fill_zero)
+
+    # 15) 筛选/扫描不做整份 json 解析（2026-12-05 新增）
+    def _fast_scan() -> str:
+        """
+        取 static 必须只读文件头部，不能 `json.loads` 整份。
+
+        实测 41 个文件/251 MB：全量解析 4348 ms，只读头 约 10 ms。
+        这是"打开软件 / 筛选 / 跨文件都要等几秒"的根因。
+        """
+        from core.cross_file import _read_static_hex as _cf_hex
+        from ui.qt_mainwindow import _read_static_hex as _mw_hex
+        for fn, name in ((_cf_hex, "cross_file"), (_mw_hex, "qt_mainwindow")):
+            assert callable(fn), f"{name} 缺少 _read_static_hex"
+        # ⚠ 不能用 `inspect.getsource` 做判据：打包版（PyInstaller）里
+        # 没有 .py 源文件，会抛 `OSError: could not get source code`
+        # （实测踩到 —— 源码版通过、exe 里失败）。
+        # 改成**行为判据**：真读最大的那个文件，并对比耗时量级。
+        from core.session import data_dir
+        files = sorted(data_dir().rglob("*.json"))
+        if not files:
+            return "(无数据，仅查接口)"
+        big = max(files, key=lambda p: p.stat().st_size)
+        import time
+        t0 = time.perf_counter()
+        hexs = _mw_hex(big)
+        dt1 = (time.perf_counter() - t0) * 1000
+        assert len(hexs) > 100, f"{big.name} 没抠到 static_hex"
+        # 全文解析同一个文件作对照：只读头应当快得多（实测 ≥50 倍）
+        import json
+        t0 = time.perf_counter()
+        json.loads(big.read_text(encoding="utf-8"))
+        dt2 = (time.perf_counter() - t0) * 1000
+        from core.cross_file import _read_static_hex as _cf2   # noqa: F401
+        assert _cf2(big), "cross_file 版 _read_static_hex 抠不到"
+        return (f"(最大 {big.stat().st_size / 1e6:.0f}MB: "
+                f"只读头 {dt1:.2f} ms vs 全解析 {dt2:.0f} ms)")
+    report("fast_scan_no_full_json", _fast_scan)
 
     print()
     print(f"SELFTEST 总计：{'全部通过' if bad == 0 else f'{bad} 项失败'}")

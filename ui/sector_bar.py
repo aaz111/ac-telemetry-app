@@ -14,12 +14,19 @@ from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
-from .theme import C, COL_HIST, COL_PIT, COL_SESS, COL_SLOW
+from .theme import C
 
 UI_FONT = "Microsoft YaHei UI"
 
-# 每段的底色（半透明，压在深色底上不刺眼）
-SEG_FILLS = ["#2b3350", "#2f3a52", "#33304d"]
+
+def _seg_fills() -> list[str]:
+    """
+    每段的底色 —— **每次绘制时从 C 取**，不能存成模块常量。
+
+    模块常量在 import 时就固定了，切主题（浅色/深色）后仍会画旧色，
+    白底上压一堆深蓝块。深色是深蓝灰，浅色是浅蓝灰（见 theme.py）。
+    """
+    return [C["seg1"], C["seg2"], C["seg3"]]
 
 
 class SectorBar(QWidget):
@@ -140,11 +147,14 @@ class SectorBar(QWidget):
             pa, pb = max(x0, pa), min(x1, pb)
             if pb > pa:
                 p.setPen(Qt.NoPen)
-                p.setBrush(QColor(80, 140, 200, 60))
+                tint = QColor(C["pit_tint"])
+                tint.setAlpha(60)
+                p.setBrush(tint)
                 p.drawRoundedRect(QRectF(pa, 3, max(1.0, pb - pa), 22),
                                   5.0, 5.0)
 
         # 每段：底色 + 名称 + 差值
+        fills = _seg_fills()
         for i, (name, a, b, dur, delta) in enumerate(self._segs):
             pa = self._to_x(a, x0, w)
             pb = self._to_x(b, x0, w)
@@ -158,7 +168,7 @@ class SectorBar(QWidget):
             # 段变窄时半径自动收小，否则圆角会吃掉整个格子。
             rr = min(self.CORNER_R, max(0.0, seg_w / 2.0 - 0.5), 11.0)
             p.setPen(Qt.NoPen)
-            p.setBrush(QColor(SEG_FILLS[i % len(SEG_FILLS)]))
+            p.setBrush(QColor(fills[i % len(fills)]))
             p.drawRoundedRect(seg, rr, rr)
             p.setPen(QPen(QColor(C["border"]), 1))
             p.setBrush(Qt.NoBrush)
@@ -215,7 +225,7 @@ def _delta_color(delta: float | None) -> QColor:
     if delta is None:
         return QColor(C["text_dim"])
     if delta < -0.0005:
-        return QColor(COL_HIST)
+        return QColor(C["col_hist"])
     if delta > 0.0005:
-        return QColor(COL_SLOW)
-    return QColor(COL_SESS)
+        return QColor(C["col_slow"])
+    return QColor(C["col_sess"])
