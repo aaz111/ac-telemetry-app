@@ -9,6 +9,25 @@
 
 ### 修复
 
+- **浅色主题下选中圈次整行消失**
+  选中后那一行变成空白。像素证据：选中前该行有 184px 文字像素，选中后 **0px**。
+  根因是 QSS 的 `::item:selected` 用了 `background:transparent` + 反色文字，而浅色主题的"反色"是白色 → **白字压白底**。深色主题底色本就黑、白字显眼，所以只在浅色暴露。
+
+  顺带查实：`RoundRowTree.drawRow()`（为"整行圆角"写的自绘）**从未被调用过** —— Qt 在 QTreeWidget 存在 `::item` 样式规则时走自己的委托，不进入子类 `drawRow()`，那段自绘一直是死代码。现在改为在 QSS 里直接给蓝色底 + 反色字。
+
+- **旧数据曲线显示不出来**
+  打开以前的数据，X 轴只显示 0.1~1.0 秒，曲线缩成一条竖线，而该圈实际 500 多秒。三处叠加：
+
+  1. 坐标轴改为复用后，`xLimits` 会留到下一次（先看 6 秒短圈，再看 500 秒长圈就被旧限制夹死）
+  2. `limit_zoom` 从 `viewRange()` 回读范围，而 `setXRange()` 之后它不一定立刻更新 → 读到上一个文件的值
+  3. 四行 XLink 的 `xLimits` 各自独立，逐行设置时互相覆盖
+
+  修法：设范围前清空 limits、用算好的目标值不回读、只给主轴设 limits、X 基准取实际显示的圈，并在设完 limits 后显式再设一次范围。
+
+  验证：遍历 22 个文件切换，0 个异常；短圈→长圈→短圈往返正确。
+
+- **选中圆角**：不能给 `::item:selected` 加 `border-radius`。`::item` 是**单元格级**渲染，一行 7 列会画成 7 枚独立圆角块、格间留白（表现就是"只有圈次那格变蓝"）。现在是不加圆角的连续色带。
+
 - **筛选到单个文件时不能切换**（用户第三次反馈同一现象，本次从根上补了测试）
   筛选后只剩 1 个文件时，下拉框只有第 0 项。代码调用 `setCurrentIndex(0)`，但当前索引本来就是 0 —— **索引没变，`currentTextChanged` 不会发出**，于是界面显示新文件、数据仍是旧的、用户点那唯一一项毫无反应。
 
@@ -47,7 +66,7 @@
 
 ### 其他
 
-- 自检项从 15 项扩到 **24 项**：新增 `theme_switch` / `file_combo_15rows` / `ui_state_persist` / `live_first_lap_game_time` / `ers_fill_at_zero` / `fast_scan_no_full_json` / `filter_single_file_switch` / `axes_reuse`。其中 `filter_single_file_switch` 与 `axes_reuse` 专门盯住**被反复复现过的问题** —— 与其再写一遍注意事项，不如让它一旦改回去就立刻失败。
+- 自检项从 15 项扩到 **26 项**：新增 `theme_switch` / `file_combo_15rows` / `ui_state_persist` / `live_first_lap_game_time` / `ers_fill_at_zero` / `fast_scan_no_full_json` / `filter_single_file_switch` / `axes_reuse` / `xrange_follows_file` / `selected_row_visible`。其中 `filter_single_file_switch` 与 `axes_reuse` 专门盯住**被反复复现过的问题** —— 与其再写一遍注意事项，不如让它一旦改回去就立刻失败。
 - 地图底图按主题重新配色（浅色下为「浅底 + 深边线」）。
 
 ### 安装
