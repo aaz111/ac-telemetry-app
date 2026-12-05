@@ -49,13 +49,27 @@ def selftest() -> int:
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
+    # ⚠ 自检**不能受用户筛选偏好影响**（2026-12-05 踩到）：
+    # `records/ui_state.json` 里存着上次选的赛道/车辆，启动会据此把文件
+    # 列表筛成 1 个，于是"短圈/长圈样本不足"这类判据全部跳过 ——
+    # 自检明明"全过"，其实什么都没检查。必须在 import 前设好。
+    import os as _os
+    _os.environ.setdefault("DSH_NO_PREF", "1")
     bad = 0
+    skipped: list[str] = []
 
     def report(name: str, fn) -> None:
         nonlocal bad
         try:
             msg = fn()
-            print(f"SELFTEST {name} OK {msg or ''}".rstrip())
+            # 返回文本里带"跳过"说明这一项**没能真正验证**（通常是缺数据）。
+            # 单独计数并在汇总里报出来 —— 否则打包版（data/ 为空）会显示
+            # "全部通过"，而其中好几项根本没跑（2026-12-05 踩到）。
+            if msg and "跳过" in msg:
+                print(f"SELFTEST {name} SKIP {msg}")
+                skipped.append(name)
+            else:
+                print(f"SELFTEST {name} OK {msg or ''}".rstrip())
         except Exception as e:
             print(f"SELFTEST {name} FAIL: {type(e).__name__}: {e}")
             bad += 1
@@ -615,9 +629,141 @@ def selftest() -> int:
         return f"(四行 PlotItem 复用, 准线={len(p._vlines)}, 右轴保留)"
     report("axes_reuse", _axes_reuse)
 
+    # 18) X 轴范围必须跟随当前文件（2026-12-05 新增）
+    def _xrange_follows_file() -> str:
+        """
+        换文件后 X 轴范围必须按**新圈**重设，不能残留上一个文件的 limits。
+
+        踩到的回归：坐标轴改为复用 PlotItem 后（见 6.58），`setLimits()`
+        设的 `xLimits` 会留到下一次。并且 `limit_zoom` 原来是从
+        `viewRange()` 回读范围 —— 而 `setXRange()` 之后它**不一定立刻更新**
+        （走 XLink 联动时尤其明显），于是读回上一个文件的值：
+        504 s 的长圈被夹成 0~1.015 s，曲线只剩一条竖线（用户实测）。
+
+        判据：先开短圈、再开长圈，X 上界必须 ≥ 圈速的 90%。
+        """
+        from PySide6.QtWidgets import QApplication
+        from ui import theme as _th
+        from ui.qt_mainwindow import App as _App
+
+        _app = QApplication.instance() or QApplication([])
+        _th.set_mode(_th.MODE_DARK)
+        w = _App()
+
+        def pump(n=20):
+            for _ in range(n):
+                _app.processEvents()
+
+        pump(60)
+        w._scan_files()
+        pump(40)
+
+        # 找一个短圈（<60s）和一个长圈（>300s）的文件。
+        # 遍历时**必须给足 processEvents**：切文件要解析 20MB json +
+        # 重绘，给太少会读到空会话（自检里踩到过，导致"数据不足，跳过"）。
+        cands = []
+        for i in range(w.cmb_file.count()):
+            if "_lap" in w.cmb_file.itemText(i):
+                continue
+            w.cmb_file.setCurrentIndex(i)
+            pump(25)
+            # 第一次切通常只是"选中"未触发加载（scan 后未 autoload），
+            # 显式保证当前会话已就位
+            if not w._sess or not w.plots._laps:
+                w._load_selected()
+                pump(25)
+            if not w._sess or not w.plots._laps:
+                continue
+            lt = max(l.lap_time_s for l in w.plots._laps)
+            cands.append((lt, i))
+        shorts = [i for lt, i in cands if lt < 60]
+        longs = [i for lt, i in cands if lt > 300]
+        if not shorts or not longs:
+            w.close()
+            return f"(短圈 {len(shorts)} 个 / 长圈 {len(longs)} 个，样本不足，跳过)"
+        w.cmb_file.setCurrentIndex(shorts[0])
+        pump(40)
+        w.cmb_file.setCurrentIndex(longs[0])
+        pump(40)
+        b = w.plots._boxes["pedal"]
+        lo, hi = b.vb.viewRange()[0]
+        cur = (w.plots._solo or w.plots._best
+               or (w.plots._laps[0] if w.plots._laps else None))
+        need = cur.lap_time_s if cur else 0
+        w.close()
+        assert hi >= need * 0.90, (
+            f"X 轴被夹在 0~{hi:.2f}s，但当前圈 {need:.2f}s —— "
+            f"limits 残留自上一个文件（limit_zoom 不要回读 viewRange）")
+        return f"(短圈→长圈: X=0~{hi:.1f}s 覆盖圈速 {need:.1f}s)"
+    report("xrange_follows_file", _xrange_follows_file)
+
+    # 19) 浅色主题选中行必须可见（2026-12-05 新增）
+    def _selected_row_visible() -> str:
+        """
+        选中圈次后整行必须有可见背景，不能"白字压白底"。
+
+        踩到的 bug：`QTreeWidget::item:selected` 原为
+        `background:transparent` + 反色文字。浅色主题反色是白 →
+        选中行整行消失（像素证据：选中前后该行文字像素 184px → 0px）。
+
+        判据：在浅色主题下选中第一行，采样行内多个点，
+        必须都接近 accent 蓝（允许抗锯齿误差）。
+        """
+        from PySide6.QtGui import QColor
+        from PySide6.QtWidgets import QApplication
+        from ui import theme as _th
+        from ui.qt_mainwindow import App as _App
+
+        _app = QApplication.instance() or QApplication([])
+        _th.set_mode(_th.MODE_LIGHT)
+        w = _App()
+
+        def pump(n=20):
+            for _ in range(n):
+                _app.processEvents()
+
+        pump(60)
+        w._scan_files()
+        pump(40)
+        if w.tree.topLevelItemCount() == 0:
+            w.close()
+            return "(无数据，跳过)"
+        w.tree.topLevelItem(0).setSelected(True)
+        w.tree.setCurrentItem(w.tree.topLevelItem(0))
+        pump(25)
+        img = w.tree.viewport().grab().toImage()
+        acc = QColor(_th.C["accent"])
+        # 采样选**行内空白处**（文字间隙），避免取到白色字
+        # 行高 28，第 0 行中心 y≈14~20；x 取列间空隙
+        got = [QColor(img.pixel(x, y))
+               for y in (14, 18, 22)
+               for x in (30, 300, 380)]
+        w.close()
+
+        def near(c):
+            return (abs(c.red() - acc.red()) <= 40
+                    and abs(c.green() - acc.green()) <= 40
+                    and abs(c.blue() - acc.blue()) <= 40)
+
+        assert any(near(c) for c in got), (
+            f"浅色主题选中行背景不是 accent 蓝，采样={[c.name() for c in got]}"
+            f"（应为 {acc.name()}）—— 大概率是 QSS ::item:selected 用了透明底")
+        return f"(选中行底色≈{acc.name()}, 采样={got[0].name()})"
+    report("selected_row_visible", _selected_row_visible)
+
     print()
-    print(f"SELFTEST 总计：{'全部通过' if bad == 0 else f'{bad} 项失败'}")
-    return 0 if bad == 0 else 1
+    if bad:
+        print(f"SELFTEST 总计：{bad} 项失败"
+              + (f"，{len(skipped)} 项跳过" if skipped else ""))
+        return 1
+    if skipped:
+        # 有跳过就不算"全部通过"：这些项没能验证，可能是环境缺数据。
+        # 退出码仍为 0（打包版 data/ 为空是**正常**的），但要如实说明。
+        print(f"SELFTEST 总计：{len(skipped)} 项跳过（缺数据，未验证）"
+              f"：{', '.join(skipped)}")
+        return 0
+    print("SELFTEST 总计：全部通过")
+    return 0
 
 
 def main() -> None:

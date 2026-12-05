@@ -175,8 +175,34 @@ def _qss() -> str:
                   outline:none;
                   font-family:'{MONO_FONT}'; font-size:9pt; }}
     QTreeWidget::item {{ height:28px; padding-left:4px;
-                         border:none; background:transparent; }}    QTreeWidget::item:selected {{ background:transparent;
+                         border:none; background:transparent; }}
+    /* 选中行：**必须在这里给背景色**（2026-12-05 用户截图）
+       ----------------------------------------------------------
+       浅色主题下选中行整行消失 —— 像素证据：选中后该行变成纯白、
+       连文字都没了（未选中时该行有 184px 文字像素，选中后 0px）。
+
+       根因不是"自绘写错颜色"，而是 `RoundRowTree.drawRow()` **根本没被
+       调用**（实测计数器恒为 0；加不加 QSS 都一样 —— Qt 在 QTreeWidget
+       存在 `::item` 样式规则时走自己的委托路径，不进入子类 drawRow）。
+       也就是说行背景**一直**是由这条 QSS 画的，子类那段 drawRow 是死代码。
+
+       原来这里写 `background:transparent` + 白色文字（反色）：
+       浅色主题的 `on_accent` 是白色 → **白字压白底，整行看不见**。
+       深色下底色本就黑、白字显眼，所以只有浅色主题暴露。
+
+       修法：选中行背景直接给 accent 蓝、文字给反色。
+
+       ⚠ **不要加 border-radius**（2026-12-05 用户截图）：
+       QSS 的 `::item` 是**按单元格**渲染的，一行 7 列就是 7 个独立矩形。
+       给 `::item:selected` 加圆角后，每个单元格各自画成一枚小圆角块，
+       相邻格之间留出白色缝 —— 截图里正是"只有圈次那一格变蓝"的样子。
+       不加圆角时各格底色无缝拼接，视觉上就是整行一条连续色带。
+       想要"整行一枚圆角"只能自绘整行，而 QTreeWidget 带 `::item` 规则时
+       不会进入子类 `drawRow()`（实测计数器恒为 0），所以退而求其次取连续色带。 */
+    QTreeWidget::item:selected {{ background:{C['accent']};
                                  color:{C['on_accent']}; }}
+    /* 悬停：浅一档灰，与深色/浅色都协调（同样不加圆角，理由同上） */
+    QTreeWidget::item:hover {{ background:{C['panel2']}; }}
     QHeaderView::section {{ background:{C['panel']}; color:{C['text_dim']};
                            border:none; padding:6px 4px;
                            font-family:'{UI_FONT}'; font-size:8pt;
@@ -566,9 +592,30 @@ class RoundRowTree(QTreeWidget):
         return self.ROW_HEIGHT
 
     def drawRow(self, painter, option, index) -> None:
+        """
+        自绘整行圆角背景（选中=蓝、悬停=浅灰），再让父类只画文字。
+
+        ⚠ 浅色主题下"选中行整行消失"（2026-12-05 用户截图）
+        --------------------------------------------------
+        原来画完蓝底就直接 `super().drawRow()`，指望 QSS 的
+        `::item:selected { color: white }` 只改文字色。实测**整行变纯白、
+        连文字都没了** —— 像素扫描证据（选中第 0 行后 y=16~28）：
+
+            未选中: 白 400px 其它 184px   （有文字）
+            已选中: 白 604px 其它   0px   （全白，文字也没了）
+
+        pyqtgraph/Qt 的委托在 `drawRow` 里会按 option 的 palette 再刷一遍
+        背景（浅色主题下 Highlight 被 QSS 抹成白色），把我们画的蓝底和
+        文字一起盖掉。深色主题下背景本来就接近黑、对比没这么明显，
+        所以这个 bug 只在浅色主题下暴露。
+
+        修法：**不让父类碰背景**——把 option 的选中态从 state 里摘掉、
+        清空 backgroundBrush，父类就只画前景文字；文字颜色由我们自己
+        指定成白色（压在蓝底上）。
+        """
         from PySide6.QtCore import QRectF
         from PySide6.QtGui import QBrush, QColor, QPainterPath
-        from PySide6.QtWidgets import QStyle
+        from PySide6.QtWidgets import QStyle, QStyleOptionViewItem
 
         rect = option.rect
         # 整行矩形：左右各缩 ROW_INSET，上下各收 1px 让行间有细缝
@@ -579,6 +626,7 @@ class RoundRowTree(QTreeWidget):
 
         selected = bool(option.state & QStyle.State_Selected)
         hovered = bool(option.state & QStyle.State_MouseOver)
+
         if selected or hovered:
             painter.save()
             painter.setRenderHint(painter.RenderHint.Antialiasing, True)
@@ -587,10 +635,40 @@ class RoundRowTree(QTreeWidget):
                 QBrush(QColor(C["accent"] if selected else C["panel2"])))
             painter.restore()
 
-        # 选中行文字要变白（否则深色字压在蓝底上看不清）。
-        # 逐列设前景色代价太大，这里把画笔颜色交给父类后，
-        # 由 QSS 的 `::item:selected { color:#ffffff }` 处理文字颜色。
-        super().drawRow(painter, option, index)
+        # 交给父类画文字，但**摘掉选中态与背景刷**：否则父类会再刷一层
+        # 不透明背景（浅色主题下是白色）把刚画好的蓝底盖掉。
+        opt = QStyleOptionViewItem(option)
+        opt.backgroundBrush = QBrush()
+        opt.state &= ~QStyle.State_Selected
+        opt.state &= ~QStyle.State_MouseOver
+        super().drawRow(painter, opt, index)
+
+        # 选中行的文字重画成白色/主题反色（蓝底上原色看不清）。
+        # 放在父类之后画，保证压在背景之上。
+        if selected:
+            painter.save()
+            fg = QColor(C["on_accent"])
+            painter.setPen(fg)
+            painter.setFont(self.font())
+            # 逐列按对齐方式重绘文字
+            for col in range(self.columnCount()):
+                if self.isColumnHidden(col):
+                    continue
+                cr = self.visualRect(self.model().index(
+                    index.row(), col, index.parent()))
+                if not cr.isValid() or cr.width() <= 0:
+                    continue
+                it = self.itemFromIndex(self.model().index(
+                    index.row(), col, index.parent()))
+                if it is None:
+                    continue
+                align = it.textAlignment(col) or (
+                    Qt.AlignLeft | Qt.AlignVCenter)
+                painter.drawText(
+                    QRectF(cr.x() + 4, cr.y(), max(1, cr.width() - 8),
+                           cr.height()),
+                    int(align), it.text(col))
+            painter.restore()
 
 
 class App(QMainWindow):

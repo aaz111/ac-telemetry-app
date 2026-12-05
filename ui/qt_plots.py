@@ -271,6 +271,36 @@ class _PlotBox:
             pass
 
     def freeze_x(self, lo: float, hi: float) -> None:
+        """
+        锁定 X 范围为 lo~hi，并清掉**上一次**留下的缩放限制。
+
+        ⚠ 必须清 limits（2026-12-05 修回归）
+        ------------------------------------
+        坐标轴改为复用 PlotItem/ViewBox 之后（见 6.58），
+        `setLimits()` 设下的 `xLimits` **会留到下一次**。上一个文件是
+        短圈（如 6.1 s → xLimits=[0, 1.015]）时，再打开 500 s 的长圈：
+
+            X 可见范围 = 0.0000 ~ 1.0150      ← 被旧 limits 夹死
+            曲线 X 数据范围 = 0.00 ~ 504.96
+
+        表现就是"旧数据曲线显示不出来 / 只看到一条 0~1 秒的线"
+        （用户实测截图 2026-12-05）。
+
+        修法：设范围前先 `setLimits()` 清空（无参）。`limit_zoom()`
+        会在需要时再设新限制。
+
+        ⚠ 还要清**联动轴**的限制：主曲线四行 XLink 到 pedal，
+        四行的 `xLimits` 各自独立。只在 pedal 上设新范围时，
+        从属轴若还带着旧的 `minXRange`，`linkedXChanged` 会把 pedal
+        又拉回旧窗口（实测：pedal 设 504.96，最终又变回 1.015）。
+        """
+        for vb in (self.vb, self.rvb):
+            if vb is None:
+                continue
+            try:
+                vb.setLimits()             # 清空旧限制（含 xLimits/xRange）
+            except Exception:
+                pass
         self.vb.setXRange(lo, hi, padding=0)
         self.vb.enableAutoRange(axis=pg.ViewBox.XAxis, enable=False)
 
@@ -305,6 +335,20 @@ class _PlotBox:
                 self.vb.setLimits(xMin=lo, xMax=hi)
             except Exception:
                 pass
+        # ⚠ 设完 limits **必须再设一次范围**（2026-12-05 修回归）
+        # ----------------------------------------------------
+        # `setLimits()` 内部会在值变化时调 `updateViewRange()`，它拿
+        # **当时的 viewRange** 去和新 `maxXRange` 校验，可能把范围夹到
+        # 一个中间值。实测：传 (0, 338.8) 进 freeze_x，出来却是
+        # 0~302.476（302.476 = 上一个 limits 的 maxXRange，残留值）。
+        # `check_axis_align_zoom` 因此报"限幅值应为 7.0710..70.7099"、
+        # 12x/30x 只夹到 9.49x。
+        # 设完 limits 再显式把范围设回去，最终状态就以这里的参数为准。
+        try:
+            self.vb.setXRange(lo, hi, padding=0)
+            self.vb.enableAutoRange(axis=pg.ViewBox.XAxis, enable=False)
+        except Exception:
+            pass
 
     def fill(self, x, y, base, color, alpha=0.2, vb=None, z=-10):
         """
@@ -1258,17 +1302,45 @@ class PlotPanel(QWidget):
         b["pedal"].freeze_y(-3, 108)
 
         if prog:
-            b["pedal"].freeze_x(0, 100)
+            x_tmax = 100.0
+            b["pedal"].freeze_x(0, x_tmax)
         else:
-            tmax = max((l.lap_time_s for l in laps), default=1.0)
-            b["pedal"].freeze_x(0, max(1.0, tmax * 1.015))
+            # ⚠ 基准要取**实际显示的那些圈**，不是入参 `laps` 全量
+            # （2026-12-05 修）：solo（只看单圈）时 `shown` 只有 1 圈，
+            # 若仍按全量 `laps` 的最大圈速设 X 轴和限幅，会出现
+            # "可见范围 70.71s、但 limits.xRange 是 74.50s"——
+            # 1x 等于没铺满、10x 夹出 9.49x（`check_axis_align_zoom` 抓到）。
+            x_base = shown if shown else laps
+            tmax = max((l.lap_time_s for l in x_base), default=1.0)
+            x_tmax = max(1.0, tmax * 1.015)
+            b["pedal"].freeze_x(0, x_tmax)
 
         # 滚轮/拖拽缩放限制在 1x~10x（用户要求）。
-        # 四行 XLink 到 pedal，所以只要给 pedal 设 limits，
-        # 缩放会被联动同步到其余三行。
-        xlo, xhi = b["pedal"].vb.viewRange()[0]
-        for key in ("pedal", "gear", "ers", "pwr"):
-            b[key].limit_zoom(xlo, xhi, 1.0, self.MAX_ZOOM)
+        #
+        # ⚠ **用刚算出的目标值，不要回头读 `viewRange()`**（2026-12-05 修回归）
+        # ------------------------------------------------------------------
+        # `setXRange()` 之后 `viewRange()` 不一定立刻反映新值（尤其走 XLink
+        # 联动时）。原来这里写 `xlo, xhi = b["pedal"].vb.viewRange()[0]`，
+        # 实测读到的仍是**上一个文件**的范围：切到 504 s 的长圈后，
+        # 这里读到 1.015 → `limit_zoom` 把 xLimits 设成 [0, 1.015]
+        # → 新范围被自己的 limits 夹死，曲线只剩一条 0~1 秒的竖线
+        # （用户报"旧数据曲线显示不出来"）。
+        #
+        # 现在直接用上面算好的 `x_tmax`，不再回读。
+        #
+        # 另外**只给 pedal 设 limits**：四行 XLink 到 pedal，可见范围自动
+        # 同步；但 `xLimits` 各自独立，逐行都设时后设的会在 linkedXChanged
+        # 里按自己的旧 limits 反向覆盖。
+        b["pedal"].limit_zoom(0.0, x_tmax, 1.0, self.MAX_ZOOM)
+        for key in ("gear", "ers", "pwr"):
+            try:
+                b[key].vb.setLimits()      # 联动轴清空旧限制，只跟随
+            except Exception:
+                pass
+            try:
+                b[key].vb.setMouseEnabled(x=True, y=False)
+            except Exception:
+                pass
 
         if laps:
             vmax = max((max((f.kmh for f in l.frames), default=0)
