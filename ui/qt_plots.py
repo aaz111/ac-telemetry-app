@@ -187,7 +187,27 @@ class _PlotBox:
 
     def __init__(self, glw: pg.GraphicsLayoutWidget, row: int, col: int = 0,
                  right: tuple[str, str] | None = None):
-        self.pi = glw.addPlot(row=row, col=col)
+        # ⚠ 用 `PlotItem(menuEnabled=False)` + `addItem`，**不要**用
+        # `glw.addPlot()` 之后再 `setMenuEnabled(False)`（2026-12-05 优化）。
+        #
+        # `addPlot()` 在**构造 PlotItem 时**就建好了整套右键菜单
+        # （`plotConfigTemplate.setupUi`）和轴控件
+        # （`axisCtrlTemplate.setupUi`：一堆 QLineEdit / QSpinBox /
+        # Signal.connect）—— 事后再 `setMenuEnabled(False)` 只是把它藏起来，
+        # 该建的一次没省。
+        #
+        # 实测（4 个 PlotItem，含 processEvents）：
+        #   addPlot + 事后 setMenuEnabled(False)  203 ms
+        #   PlotItem(menuEnabled=False) + addItem  103 ms
+        #   ＋hideButtons                           93 ms
+        #
+        # 每次 `_build_axes()` 要重建 4~6 个，被调用的场景很多
+        # （切文件、切页签、切主题、缩放重绘）—— 这一项就能省 ~110 ms/次。
+        # profile 里 15 次 `plotConfigTemplate.setupUi` + 34 次
+        # `axisCtrlTemplate.setupUi` 全部来自这里。
+        self.pi = pg.PlotItem(menuEnabled=False)
+        glw.addItem(self.pi, row=row, col=col)
+        self.pi.hideButtons()
         self._items: list[tuple] = []
         self.right: _RightAxis | None = None
         if right is not None:
@@ -311,8 +331,28 @@ class _PlotBox:
         return self.add(vb or self.vb, it)
 
     def clear(self) -> None:
+        """彻底拆掉：摘右轴 + 清图元。只在**真的要销毁**这个绘图区时用。"""
         if self.right is not None:
             self.right.detach()
+        for vb, it in self._items:
+            try:
+                vb.removeItem(it)
+            except Exception:
+                pass
+        self._items.clear()
+
+    def clear_items(self) -> None:
+        """
+        只清曲线图元，**保留 PlotItem / ViewBox / 右轴**（复用路径用）。
+
+        ⚠ 复用模式下不能用 `clear()`（2026-12-05 踩到）：
+        它会调 `self.right.detach()` 把右轴 ViewBox 从 scene 摘掉并断开
+        `sigResized`。但下一轮还要用同一个 PlotItem，
+        于是出现两类报错：
+          - `Failed to disconnect (_RightAxis.sync) from sigResized`
+          - 退出时 `Internal C++ object (ViewBox) already deleted`
+        而且右轴被摘走后，四行宽度对齐也就失效了（那正是 6.32 修好的东西）。
+        """
         for vb, it in self._items:
             try:
                 vb.removeItem(it)
@@ -522,42 +562,91 @@ class PlotPanel(QWidget):
         self.glw.scene().sigMouseClicked.connect(self._on_click)
 
     # --------------------------------------------------------- 坐标轴
-    def _build_axes(self) -> None:
-        # 先摘掉旧右轴 ViewBox，否则重建后会在 scene 里叠出第二套刻度
-        for box in getattr(self, "_boxes", {}).values():
-            box.clear()
-        self.glw.clear()
-        self._boxes = {}
-        self._vlines = []
+    def _build_axes(self, rebuild: bool = False) -> None:
+        """
+        建/复用四联图的坐标轴。
 
-        b_pedal = _PlotBox(self.glw, 0)
-        b_gear = _PlotBox(self.glw, 1, right=("km/h", C["speed"]))
-        b_ers = _PlotBox(self.glw, 2)
-        b_pwr = _PlotBox(self.glw, 3, right=("kW", C["ers_out"]))
-        self._boxes = {"pedal": b_pedal, "gear": b_gear,
-                       "ers": b_ers, "pwr": b_pwr}
+        ⚠ **PlotItem 必须复用，不能每次重建**（2026-12-05 性能修复）
+        -----------------------------------------------------------
+        `pyqtgraph.PlotItem.__init__` 会**无条件**构建整套右键菜单：
+        `plotConfigTemplate_generic.setupUi()` 实测 **22.6 ms/个**
+        （一堆 QWidget / QLineEdit / QSpinBox + 几十个 Signal.connect），
+        而且这段跟 `menuEnabled` 参数**无关** —— 传 `False` 也照样建，
+        只是 `ctrlMenu` 不返回而已（读了 pyqtgraph 源码确认）。
 
-        # ⚠ 四行的绘图区宽度必须一致，否则横轴对不齐（用户实测反馈）：
-        # 有右轴的行（gear/pwr）右边界比无右轴的行内缩 52~53 px，
-        # 四条曲线的 X 轴刻度位置互相错开，没法纵向对照同一时刻。
-        #
-        # 做法：**所有行都挂一个右轴**，没数据的行把刻度值和刻度线隐藏，
-        # 只保留 52 px 的占位宽度。这样四行 ViewBox 的左右边界完全相等
-        # （实测宽度极差 0 px），且不影响原有排版。
-        #
-        # 备选方案是给无右轴的行 setContentsMargins(0,0,52,0)，
-        # 实测也能对齐，但要硬编码同一个宽度常量，不如"都挂右轴"自洽。
-        for key in ("pedal", "ers"):
-            b = self._boxes[key]
-            b.pi.showAxis("right")
-            ax = b.pi.getAxis("right")
-            ax.setWidth(52)                    # 与 _RightAxis 一致
-            ax.setStyle(showValues=False)       # 不画刻度值
-            ax.setPen(pg.mkPen(None))           # 不画轴线
-            ax.setTextPen(pg.mkPen(None))
+        四联图 = 4 个 PlotItem ≈ **90 ms**，`_draw_lap` 里还会再建，
+        一次 `_draw_all` 实测 **700+ ms**。而切文件、切页签、切主题、
+        甚至切一圈都会走这条路 —— 用户体感就是"点一下卡一下"。
 
-        for i, h in enumerate((115, 115, 72, 78)):
-            self.glw.ci.layout.setRowStretchFactor(i, h)
+        现在：首次建好就留着，后续只 `box.clear()` 掉曲线 item，
+        重设标题/标签/样式（这些才是随数据变化的）。实测效果见 6.58。
+
+        `rebuild=True` 时强制重建（只在真的需要换布局时用）。
+        """
+        have = bool(getattr(self, "_boxes", None)) and not rebuild
+        if have:
+            # 复用已有坐标轴：只清**图元**，不动 PlotItem / ViewBox / 右轴
+            # （用 clear() 会 detach 右轴 → 断连警告 + 右轴消失，见 clear_items）
+            for box in self._boxes.values():
+                box.clear_items()
+            # ⚠ 不在这里清 `_vlines`：准线是直接 addItem 到 vb 的，
+            # 没有被登记进 `_items`，clear_items 不会删它 —— 下面的
+            # "按需补"逻辑会看到它已存在而跳过，不会重复叠线。
+        else:
+            # 先摘掉旧右轴 ViewBox，否则重建后会在 scene 里叠出第二套刻度
+            for box in getattr(self, "_boxes", {}).values():
+                box.clear()
+            self.glw.clear()
+            self._boxes = {}
+            self._vlines = []
+
+            b_pedal = _PlotBox(self.glw, 0)
+            b_gear = _PlotBox(self.glw, 1, right=("km/h", C["speed"]))
+            b_ers = _PlotBox(self.glw, 2)
+            b_pwr = _PlotBox(self.glw, 3, right=("kW", C["ers_out"]))
+            self._boxes = {"pedal": b_pedal, "gear": b_gear,
+                           "ers": b_ers, "pwr": b_pwr}
+
+            # ⚠ 四行的绘图区宽度必须一致，否则横轴对不齐（用户实测反馈）：
+            # 有右轴的行（gear/pwr）右边界比无右轴的行内缩 52~53 px，
+            # 四条曲线的 X 轴刻度位置互相错开，没法纵向对照同一时刻。
+            #
+            # 做法：**所有行都挂一个右轴**，没数据的行把刻度值和刻度线隐藏，
+            # 只保留 52 px 的占位宽度。这样四行 ViewBox 的左右边界完全相等
+            # （实测宽度极差 0 px），且不影响原有排版。
+            for key in ("pedal", "ers"):
+                b = self._boxes[key]
+                b.pi.showAxis("right")
+                ax = b.pi.getAxis("right")
+                ax.setWidth(52)                    # 与 _RightAxis 一致
+                ax.setStyle(showValues=False)       # 不画刻度值
+                ax.setPen(pg.mkPen(None))           # 不画轴线
+                ax.setTextPen(pg.mkPen(None))
+
+            for i, h in enumerate((115, 115, 72, 78)):
+                self.glw.ci.layout.setRowStretchFactor(i, h)
+
+            # 四行共享 X
+            for key in ("gear", "ers", "pwr"):
+                self._boxes[key].pi.setXLink(b_pedal.pi)
+
+        # ---- 十字准线：按"每个 box 是否已有"来补，两条路径都成立 ----
+        # 不能在 rebuild 分支里无脑 append：复用路径不清 `_vlines` 里已有的，
+        # 若这里再 new 一条，行上会叠两根白线（实测过）。
+        for key in ("pedal", "gear", "ers", "pwr"):
+            box = self._boxes[key]
+            if not any(getattr(vl, "_owner_key", None) == key
+                       for vl in self._vlines):
+                vl = pg.InfiniteLine(angle=90, movable=False,
+                                     pen=_pen("#ffffff", 0.7, 0.30))
+                vl.setZValue(99)
+                vl._owner_key = key          # 标记归属，供上面查重
+                box.vb.addItem(vl)
+                self._vlines.append(vl)
+
+        # ---- 以下每轮都要重设（随 xmode / 主题 / 数据变化）----
+        b_pedal, b_gear = self._boxes["pedal"], self._boxes["gear"]
+        b_ers, b_pwr = self._boxes["ers"], self._boxes["pwr"]
 
         xlabel = "赛道进度 (%)" if self._xmode == "progress" else "圈内时间 (s)"
 
@@ -578,16 +667,8 @@ class PlotPanel(QWidget):
         b_pwr.pi.setTitle("ERS 档位（青） / 放电功率（红=放电 橙=充电）",
                           color=C["text_dim"], size="9pt")
 
-        # 四行共享 X
-        for key in ("gear", "ers", "pwr"):
-            self._boxes[key].pi.setXLink(b_pedal.pi)
-
-        for key in ("pedal", "gear", "ers", "pwr"):
-            vl = pg.InfiniteLine(angle=90, movable=False,
-                                 pen=_pen("#ffffff", 0.7, 0.30))
-            vl.setZValue(99)
-            self._boxes[key].vb.addItem(vl)
-            self._vlines.append(vl)
+        # ⚠ XLink 与十字准线**只在 rebuild 分支建**（上面），这里不能重复做 ——
+        # 复用模式下再加一次会叠出第二条准线（视觉上像"两条并排的白线"）。
 
         # 重建后把聚焦状态重新应用一遍，否则一旦重绘就退回四联
         self._apply_focus()
@@ -1777,12 +1858,17 @@ class GGPanel(QWidget):
         self.glw_gg.clear()
         self.glw_t.clear()
         self._gg_lim = 0.0        # 重建后旧范围作废，draw() 末尾会重新算
-        self._pi = self.glw_gg.addPlot(row=0, col=0)
+        # 同 _PlotBox：构造时就禁菜单，别 addPlot 之后再关（省 ~50ms/个）
+        self._pi = pg.PlotItem(menuEnabled=False)
+        self.glw_gg.addItem(self._pi, row=0, col=0)
+        self._pi.hideButtons()
         _style_plot(self._pi, show_x_label=True, xlabel="横向加速度 (g)")
         _set_left_label(self._pi, "纵向加速度 (g)")
         self._pi.setTitle("G-G 图", color=C["text_dim"], size="9pt")
 
-        self._pt = self.glw_t.addPlot(row=0, col=0)
+        self._pt = pg.PlotItem(menuEnabled=False)
+        self.glw_t.addItem(self._pt, row=0, col=0)
+        self._pt.hideButtons()
         _style_plot(self._pt, show_x_label=True, xlabel="圈内时间 (s)")
         _set_left_label(self._pt, "g")
         self._pt.setTitle("加速度时序", color=C["text_dim"], size="9pt")

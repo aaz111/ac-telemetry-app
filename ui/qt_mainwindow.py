@@ -921,6 +921,13 @@ class App(QMainWindow):
         self.cmb_file.setSizePolicy(QSizePolicy.Expanding,
                                     QSizePolicy.Fixed)
         self.cmb_file.currentTextChanged.connect(self._on_file_changed)
+        # **再挂一个 `activated`**（2026-12-05 加）：`currentTextChanged`
+        # 只在索引**变化**时发；用户点开下拉、选了"已经选中的那一项"时
+        # 索引没变，信号不会来 → 表面"点了没反应"。
+        # `activated` 是"用户真的从列表里选了一项（含当前项）"，
+        # 正好补上这个缺口。`_on_file_changed` 里用路径去重，所以
+        # 两个信号同时到达也不会重复解析。
+        self.cmb_file.activated.connect(self._on_file_activated)
         row.addWidget(self.cmb_file, 1)
 
         btn = QPushButton("重新扫描")
@@ -1358,7 +1365,7 @@ class App(QMainWindow):
             return [l for _, l in self._group.all_laps()]
         return list(self._sess.laps) if self._sess else []
 
-    def _scan_files(self, auto_load: bool = False) -> list[tuple[str, Path]]:
+    def _scan_files(self) -> list[tuple[str, Path]]:
         """
         递归扫描 data/，填文件下拉。返回**筛选后**的 [(显示名, 路径)]。
 
@@ -1368,7 +1375,6 @@ class App(QMainWindow):
 
         扫描完顺手重建「赛道/车辆」筛选框的候选（2026-12-05）。
 
-        `auto_load=True` 只在首次启动时传：扫描完自动加载第一个文件。
         """
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         all_files: list[tuple[str, Path]] = []
@@ -1397,7 +1403,7 @@ class App(QMainWindow):
         # 全部文件存档（跨文件对比要用全集，不能用筛选后的子集）
         self._all_files = all_files
         # 重建筛选框候选（会触发 _on_filter_changed 填文件下拉）
-        self._rebuild_filters(auto_load=auto_load)
+        self._rebuild_filters()
         return self._files
 
     # ---- 筛选（2026-12-05 新增）------------------------------------
@@ -1438,7 +1444,7 @@ class App(QMainWindow):
         self._meta_cache[key] = (track, car)
         return track, car
 
-    def _rebuild_filters(self, auto_load: bool = False) -> None:
+    def _rebuild_filters(self) -> None:
         """重建「赛道 / 车辆」候选，然后刷新文件列表。"""
         tracks: set[str] = set()
         by_track: dict[str, set[str]] = {}
@@ -1492,7 +1498,7 @@ class App(QMainWindow):
         self._pref_track = ""
         self._pref_car = ""
 
-        self._apply_file_filter(auto_load=auto_load)
+        self._apply_file_filter()
 
     def _on_filter_changed(self, *_a) -> None:
         """筛选框变化。赛道变了要重建车辆候选，然后过滤文件列表。"""
@@ -1529,33 +1535,32 @@ class App(QMainWindow):
         self.cmb_car.blockSignals(False)
         self._apply_file_filter()
 
-    def _apply_file_filter(self, auto_load: bool = False) -> None:
+    def _apply_file_filter(self) -> None:
         """
         按当前筛选条件重填文件下拉 + `self._files`。
 
-        **只是过滤列表，不自动选中文件**（用户确认的交互 b）——
-        筛完还是要手动点某个文件。
+        ⚠ 这个函数前后踩了三次坑，结论固定下来
+        ---------------------------------------
+        **当前文件被筛掉时，必须主动加载新的第 0 项。**
+        不能指望用户点击去触发 —— 他会点，但点不动。
 
-        ⚠ 参数 `auto_load`（2026-12-05 加，修"筛选/启动卡顿"）
-        -----------------------------------------------------
-        原实现只要"当前文件被筛掉"就立刻 `_load_selected()`，
-        而 `load_session` 解析一个 28 MB 文件要 **761 ms**（实测），
-        于是**每切一次赛道筛选就卡 1.3~2.4 秒**（用户实测反馈）。
+        坑的演进：
+          ① 第一版：blocked 期间 `setCurrentIndex(0)` → 信号被吞 →
+             界面显示新文件、数据还是旧的、点它无反应（HANDOVER 6.52）。
+          ② 修法一：blocked 期间只填充、解除后显式设第 0 项。
+             **不够** —— 只剩 1 个文件时第 0 项本来就是当前项，
+             `setCurrentIndex(0)` 索引没变 → `currentTextChanged` 不发 →
+             仍然点不动（用户第二轮实测复现）。
+          ③ 曾想"筛完不加载、等用户点"来省一次解析（761 ms）。
+             **这是错的**：界面与数据不一致，用户无法判断自己在看哪个文件。
+             而且筛选变慢的真正原因已从根源解决（`_static_of` 只读文件头、
+             `sessions_for` 先轻量预筛，见 HANDOVER 6.57）——
+             现在这一次解析是"必要且唯一"的一次。
 
-        这既违背"只过滤、不自动选中"的既定交互，也没必要：
-        用户下一步本来就要自己点文件。所以默认 `auto_load=False`，
-        只在**首次启动**（`_autoload`）时传 True 自动打开第一个。
-        筛完后下拉框停在第 0 项但**不加载**，用户点它即正常加载
-        （blockSignals 已解除，信号正常）。
-
-        ⚠ 这里还有个更早的陷阱（2026-12-05 用户报"选了文件不生效"）：
-        重填下拉时要 `blockSignals(True)` 避免中途触发
-        `currentTextChanged` → `_load_selected()`（会拿到半成品列表）。
-        但如果在 blocked 期间把 `currentIndex` 设成 0，
-        **信号没发出去、界面显示新文件、数据还是旧的**，
-        而用户再去点那个"已经选中"的第 0 项不会有任何事件 ——
-        于是怎么点都没反应。修法：blocked 期间只填充**不设当前项**；
-        解除 block 后**显式**设第 0 项（此时信号正常）。
+        现在的做法：
+          - 筛完若原文件还在 → 保持选中，不重复加载
+          - 原文件被筛掉 → 设第 0 项并**直接** `_load_selected()`
+          - 另外挂 `activated` 信号，让"点击已选中项"也能重新加载
         """
         want_tr = self.cmb_track.currentText()
         want_car = self.cmb_car.currentText()
@@ -1603,19 +1608,14 @@ class App(QMainWindow):
         self.cmb_track.setToolTip(tip)
         self.cmb_file.setToolTip(tip)
 
-        # blocked 期间没能触发的加载，在这里补上
+        # ---- 筛选后当前文件被筛掉：必须主动加载新的第 0 项 ----
+        # 详见函数头 docstring 里记的三次踩坑（用户第二轮实测又复现了一次：
+        # 只剩单个文件时 setCurrentIndex(0) 索引没变、信号不发、点不动）。
         if out and keep < 0:
-            # 原文件被筛掉了（或还没选过文件）：**显式**设第 0 项。
-            # 此时 blockSignals 已解除，用户点它会正常触发加载；
-            # 只有 auto_load（首次启动）才代劳加载。
+            # 解除 block 后显式设第 0 项（此时信号正常，但即使不发信号，
+            # 下面也会主动加载，不依赖它）
             self.cmb_file.setCurrentIndex(0)
-            if auto_load:
-                self._load_selected()
-            else:
-                # 不自动解析大文件；但要把界面状态标成"待选择"，
-                # 避免顶栏/表格还显示上一个文件的旧数据（会让人误读）。
-                self.lbl_hint.setText(
-                    f"已筛选 {len(out)} 个文件，请选择要加载的那个")
+            self._load_selected()
         elif not out:
             # 筛选结果为空：清空展示，避免留着上一个文件的旧数据
             self._cur_path = None
@@ -1631,16 +1631,40 @@ class App(QMainWindow):
 
     def _autoload(self) -> None:
         """首次启动：扫描后**自动加载**第一个文件（这是唯一自动加载的路径）。"""
-        files = self._scan_files(auto_load=True)
+        files = self._scan_files()
         if files:
             self.cmb_file.setCurrentIndex(0)
             self._load_selected()
 
     def _on_file_changed(self, name: str) -> None:
+        """索引变化（切到别的文件）。"""
         if name and not name.startswith("("):
             self._load_selected()
 
-    def _load_selected(self) -> None:
+    def _on_file_activated(self, idx: int) -> None:
+        """
+        用户从下拉列表里**主动选了**一项（含"已选中的那一项"）。
+
+        `currentTextChanged` 只在索引变化时发，所以"点当前项"要靠这个。
+        内部用 `force=True` 重新加载 —— 用户明确点了一下，
+        就该有明确的响应（哪怕数据看着一样）。
+        """
+        if idx < 0:
+            return
+        label = self.cmb_file.itemText(idx)
+        if not label or label.startswith("("):
+            return
+        self._load_selected(force=True)
+
+    def _load_selected(self, force: bool = False) -> None:
+        """
+        加载下拉框当前选中的文件。
+
+        `force=False` 时，如果路径与已加载的**完全相同**就直接返回 ——
+        `currentTextChanged` 与 `activated` 两个信号可能同时到达，
+        不去重会解析两遍（`load_session` 一个 20MB 文件要 760 ms）。
+        `force=True`（用户明确点击）则强制重走一遍。
+        """
         idx = self.cmb_file.currentIndex()
         if idx < 0:
             return
@@ -1655,6 +1679,13 @@ class App(QMainWindow):
                 break
         if path is None:
             path = DATA_DIR / label
+
+        # 去重：同一路径且已有会话 → 不重复解析
+        if (not force and self._sess is not None
+                and self._cur_path == path
+                and str(path) in self._sessions):
+            return
+
         self._cur_path = path
 
         key = str(path)

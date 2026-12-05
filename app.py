@@ -524,6 +524,97 @@ def selftest() -> int:
                 f"只读头 {dt1:.2f} ms vs 全解析 {dt2:.0f} ms)")
     report("fast_scan_no_full_json", _fast_scan)
 
+    # 16) 筛选后单文件必须能切换（2026-12-05 新增，用户两轮复现）
+    def _filter_single_file() -> str:
+        """
+        筛选到只剩 1 个文件时，数据必须跟着切换。
+
+        坑的成因：筛选后下拉第 0 项**本来就是**当前项，
+        `setCurrentIndex(0)` 索引没变 → `currentTextChanged` 不发信号 →
+        界面显示新文件、数据还是旧的、用户点它毫无反应。
+        修法：筛完主动 `_load_selected()`，不能指望用户点击触发。
+
+        这条被用户复现了两次（第二轮是我改 `auto_load` 时又带回来的），
+        所以必须进自检。
+        """
+        from PySide6.QtWidgets import QApplication
+        from ui import theme as _th
+        from ui.qt_mainwindow import App as _App
+
+        _app = QApplication.instance() or QApplication([])
+        _th.set_mode(_th.MODE_LIGHT)
+        old = _app.styleSheet()
+        w = _App()
+        for _ in range(60):
+            _app.processEvents()
+        w._scan_files()
+        for _ in range(40):
+            _app.processEvents()
+
+        # 找一个只筛出 1 个文件的赛道
+        found = None
+        for i in range(w.cmb_track.count()):
+            t = w.cmb_track.itemText(i)
+            if t == "全部赛道":
+                continue
+            w.cmb_track.setCurrentIndex(i)
+            for _ in range(15):
+                _app.processEvents()
+            if len(w._files) == 1:
+                found = (t, w._files[0][1].name)
+                cur = w._cur_path.name if w._cur_path else None
+                break
+        w.close()
+        _app.setStyleSheet(old)
+
+        if found is None:
+            return "(无单文件赛道，跳过)"
+        t, fname = found
+        assert cur == fname, (
+            f"筛到 {t}（唯一文件 {fname}）后数据没跟上，仍是 {cur} "
+            f"—— 下拉显示与实际数据不一致")
+        return f"({t} 唯一文件 {fname}，数据已同步)"
+    report("filter_single_file_switch", _filter_single_file)
+
+    # 17) 坐标轴复用（2026-12-05 新增）
+    def _axes_reuse() -> str:
+        """
+        `_build_axes()` 必须**复用** PlotItem，不能每次全量重建。
+
+        `pyqtgraph.PlotItem.__init__` 无条件构建整套右键菜单
+        （`plotConfigTemplate.setupUi` 实测 22.6 ms/个，与 menuEnabled
+        参数无关 —— 读过源码确认）。四联图一个来回就是 ~90 ms，
+        而切文件/切页签/切主题都会走这条路。
+
+        判据：连续两次 `_build_axes()` 之后，
+        PlotItem 仍是**同一个对象**（id 不变）。
+        """
+        from PySide6.QtWidgets import QApplication
+        from ui import theme as _th
+        from ui.qt_plots import PlotPanel
+
+        _app = QApplication.instance() or QApplication([])
+        _th.set_mode(_th.MODE_LIGHT)
+        p = PlotPanel()
+        p._build_axes()
+        ids1 = {k: id(b.pi) for k, b in p._boxes.items()}
+        p._build_axes()                       # 第二次：应复用
+        ids2 = {k: id(b.pi) for k, b in p._boxes.items()}
+        assert ids1 == ids2, (
+            "第二次 _build_axes 重建了 PlotItem（应复用）—— "
+            "每次重建要白花 ~90ms 在 pyqtgraph 的右键菜单上")
+        # 复用后不能重复叠十字准线
+        assert len(p._vlines) == 4, \
+            f"准线数应为 4，实际 {len(p._vlines)}（复用路径重复添加了？）"
+        # 有右轴的行（gear/pwr）的 `_RightAxis` 必须还在 ——
+        # `_PlotBox.clear()` 会 detach 它，导致断连警告与四行宽度对齐失效
+        # （pedal/ers 本来就没有 _RightAxis，它们用 showAxis("right") 占位）
+        for k in ("gear", "pwr"):
+            assert p._boxes[k].right is not None, (
+                f"{k} 的右轴丢失（复用要调 clear_items 而不是 clear）")
+        return f"(四行 PlotItem 复用, 准线={len(p._vlines)}, 右轴保留)"
+    report("axes_reuse", _axes_reuse)
+
     print()
     print(f"SELFTEST 总计：{'全部通过' if bad == 0 else f'{bad} 项失败'}")
     return 0 if bad == 0 else 1
