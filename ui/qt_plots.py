@@ -570,6 +570,10 @@ class PlotPanel(QWidget):
         self._mini_ref_lap = None        # mini sector 的基准圈（最快有效圈）
         # 跨文件对比时，同一赛道布局下的全部有效圈（空 = 关掉跨文件）
         self._cross_valid: list = []
+        # 弯道底纹（2026-12-08 新增，见 HANDOVER 第 8 节 ②）
+        self._corners: list = []         # 当前赛道的弯道（由主窗口注入）
+        self._shade_corners = True       # 是否在四联图上打弯道底色
+        self._corner_regions: list = []  # 已画的 LinearRegionItem（重绘前清）
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(6, 6, 6, 2)
@@ -586,6 +590,10 @@ class PlotPanel(QWidget):
         lay.addWidget(self.mini_bar)
         self.sector_bar = SectorBar()
         lay.addWidget(self.sector_bar)
+        # 点 mini 段 → 曲线缩放到该段 + 赛道图定位（2026-12-08 新增）
+        self.mini_bar.segmentClicked.connect(self._on_mini_clicked)
+        # 外部回调：主窗口挂上去做赛道图联动
+        self.on_zoom_to_ncp = None      # callable(ncp_lo, ncp_hi, label) | None
         # 绘图区尺寸/位置变化时要重新对齐 sector 条
         self.glw.installEventFilter(self)
 
@@ -596,9 +604,27 @@ class PlotPanel(QWidget):
         self._legend_bar.setSpacing(6)
         lay.addWidget(self._legend_host)
 
+        # 信息栏 + 「还原缩放」按钮（2026-12-08）
+        # ----------------------------------------
+        # 点弯道行 / 点 mini 段会把 X 轴缩放到很窄的区间（一个弯在时间轴上
+        # 只有 0.5~2 s），滚轮要滚很多次才能退回整圈。给一个显式按钮，
+        # 并且只在"手动缩放过"时出现，不占平时的地方。
+        info_row = QHBoxLayout()
+        info_row.setContentsMargins(0, 0, 0, 0)
+        info_row.setSpacing(8)
         self._info = QLabel("把鼠标移到图上查看数值　·　双击任意曲线图放大该图")
         self._info.setStyleSheet(f"color:{C['text_dim']};font-size:8pt;")
-        lay.addWidget(self._info)
+        info_row.addWidget(self._info, 1)
+        self.btn_reset_zoom = QPushButton("还原缩放")
+        self.btn_reset_zoom.setObjectName("DimSmall")
+        self.btn_reset_zoom.setMinimumHeight(20)
+        self.btn_reset_zoom.setMaximumWidth(84)
+        self.btn_reset_zoom.setVisible(False)
+        self.btn_reset_zoom.setToolTip(
+            "把曲线 X 轴退回整圈视图（点弯道行或 mini 段之后出现）")
+        self.btn_reset_zoom.clicked.connect(self._on_reset_zoom_clicked)
+        info_row.addWidget(self.btn_reset_zoom, 0)
+        lay.addLayout(info_row)
 
         self._empty = None
         self._build_axes()
@@ -633,6 +659,11 @@ class PlotPanel(QWidget):
             # （用 clear() 会 detach 右轴 → 断连警告 + 右轴消失，见 clear_items）
             for box in self._boxes.values():
                 box.clear_items()
+            # 弯道底纹的 LinearRegionItem 也是通过 box.add() 登记的，
+            # 已被 clear_items 一并移除 —— 这里同步清引用，否则下一轮
+            # `_apply_corner_shade` 会对着已移除的 item 再 removeItem 一次
+            # （有 try 兜着不会报错，但引用会越攒越多）。
+            self._corner_regions = []
             # ⚠ 不在这里清 `_vlines`：准线是直接 addItem 到 vb 的，
             # 没有被登记进 `_items`，clear_items 不会删它 —— 下面的
             # "按需补"逻辑会看到它已存在而跳过，不会重复叠线。
@@ -643,6 +674,7 @@ class PlotPanel(QWidget):
             self.glw.clear()
             self._boxes = {}
             self._vlines = []
+            self._corner_regions = []
 
             b_pedal = _PlotBox(self.glw, 0)
             b_gear = _PlotBox(self.glw, 1, right=("km/h", C["speed"]))
@@ -926,6 +958,183 @@ class PlotPanel(QWidget):
         if self.sector_bar.isVisible():
             self._sync_sector_range()
 
+    # --------------------------------------------------------- 缩放到区间
+    def x_span_for_ncp(self, ncp_lo: float, ncp_hi: float,
+                       pad_frac: float = 0.15) -> tuple[float, float] | None:
+        """
+        把赛道进度区间 [ncp_lo, ncp_hi] 换算成**当前 X 轴**上的时刻/百分比区间。
+
+        为什么需要它
+        ------------
+        弯道表和 mini sector 条拿到的都是 **ncp**（0..1），而曲线的 X 轴
+        有两种模式：时间轴（秒）和进度轴（ncp×100）。要让曲线跟着缩放到
+        某个弯/某段，必须先把 ncp 换算成当前 X 轴的坐标。
+
+        ⚠ 时间轴下**不能用 `ncp × 圈速` 换算**（2026-12-08）
+        ------------------------------------------------
+        实测圣保罗基准圈：ncp=0.75 处真实时刻比线性换算晚 3.98 s（+5.7%），
+        ncp=0.5 处早 2.85 s（-4.1%）—— 弯道慢、直道快，时间与进度严重
+        非线性（`mini_sector_bar._to_x` 已经踩过同一个坑）。
+        必须按**当前显示圈的帧数据**插值：把 (展开 ncp, 帧时刻) 建表查值。
+
+        返回 None 表示算不出来（没数据 / 区间不落在本圈范围内）。
+        """
+        lap = self._solo or self._best or (
+            self._laps[0] if self._laps else None)
+        if lap is None or len(lap.frames) < 3:
+            return None
+        if ncp_hi <= ncp_lo:
+            return None
+
+        if self._xmode == "progress":
+            # 进度轴：X 就是 ncp×100，直接换算（与 _draw_lap 同口径）
+            pad = (ncp_hi - ncp_lo) * pad_frac
+            lo = max(0.0, (ncp_lo - pad) * 100.0)
+            hi = min(100.0, (ncp_hi + pad) * 100.0)
+            return (lo, hi) if hi > lo else None
+
+        # 时间轴：按帧插值
+        fs = lap.frames
+        ncp = np.asarray([f.ncp for f in fs], dtype=float)
+        t = np.asarray([f.t - fs[0].t for f in fs], dtype=float)
+        # 展开回绕（与 core/session._unroll_ncp 同口径）
+        base = 0.0
+        xs = np.empty_like(ncp)
+        prev = ncp[0]
+        xs[0] = ncp[0]
+        for i in range(1, len(ncp)):
+            if ncp[i] < prev - 0.5:
+                base += 1.0
+            xs[i] = base + ncp[i]
+            prev = ncp[i]
+        keep = np.concatenate(([True], np.diff(xs) > 1e-9))
+        xs, t = xs[keep], t[keep]
+        if len(xs) < 3:
+            return None
+        lo_d, hi_d = float(xs[0]), float(xs[-1])
+
+        # 弯的 ncp 是绝对 0..1，当前圈的展开进度可能是 0.99~1.99，
+        # 试整数偏移让区间落进数据范围（见 _corner_spans 的同款处理）
+        pick = None
+        for off in (0, -1, 1, -2, 2):
+            if lo_d - 1e-9 <= ncp_lo + off and ncp_hi + off <= hi_d + 1e-9:
+                pick = off
+                break
+        if pick is None:
+            return None
+        a, b = ncp_lo + pick, ncp_hi + pick
+        x0 = float(np.interp(a, xs, t))
+        x1 = float(np.interp(b, xs, t))
+        if x1 <= x0:
+            return None
+        pad = (x1 - x0) * pad_frac
+        return (max(0.0, x0 - pad), x1 + pad)
+
+    def zoom_to_range(self, lo: float, hi: float,
+                      label: str = "") -> bool:
+        """
+        把四联图的 X 轴缩放到 [lo, hi]（2026-12-08 新增）。
+
+        用于：点弯道表的行 → 曲线缩放到那个弯；点 mini sector 段 → 缩放到那段。
+
+        ⚠ 必须**临时放宽 `minXRange`**（2026-12-08 实测）
+        ----------------------------------------------
+        `limit_zoom()` 按用户要求把最小可见宽度限制为"全宽/10"
+        （monza 单圈 85 s → 最小 8.5 s）。但一个弯在时间轴上通常只有
+        0.5~2 s，mini 段更短 —— 直接 `setXRange` 会被 `xRange`
+        下限夹回去：实测想设 0.8 s，实际得到 9.54 s 宽，
+        等于"点了没反应"。
+
+        做法：设范围前把 limits 的 `minXRange` 临时改成本次要用的宽度，
+        滚轮再缩时仍受新下限约束（不会无限放大），点「还原」时
+        `reset_zoom()` 把 10x 的限制装回去。
+
+        返回是否真的设进去了。
+        """
+        b = self._boxes.get("pedal")
+        if b is None or hi <= lo:
+            return False
+        span = hi - lo
+        # 数据完整范围：用于 xLimits 的平移边界
+        lim = b.vb.state.get("limits") or {}
+        xl = (lim.get("xLimits") or [None, None])[0]
+        xh = (lim.get("xLimits") or [None, None])[1]
+        if xl is None or xh is None or xh <= xl:
+            xl, xh = 0.0, max(hi, 1.0)
+        try:
+            b.vb.setLimits(xMin=float(xl), xMax=float(xh),
+                           minXRange=max(1e-6, span * 0.5),
+                           maxXRange=max(float(xh - xl), span))
+            b.vb.setXRange(float(lo), float(hi), padding=0)
+            b.vb.enableAutoRange(axis=pg.ViewBox.XAxis, enable=False)
+        except Exception:
+            return False
+        self._zoomed_manual = True
+        btn = getattr(self, "btn_reset_zoom", None)
+        if btn is not None:
+            btn.setVisible(True)
+        if label:
+            self._info.setText(f"{label}　·　点「还原缩放」或滚轮恢复")
+        # 条要立刻跟上（sigRangeChanged 也会触发，但显式刷一次更稳）
+        self._sync_sector_range()
+        return True
+
+    def _on_reset_zoom_clicked(self) -> None:
+        """
+        点「还原缩放」按钮（2026-12-08）。
+
+        除了把曲线退回整圈，**也要让赛道图和弯道表选中态一起还原** ——
+        否则会出现"曲线是整圈、地图还锁在某个弯"的不一致状态。
+        """
+        self.reset_zoom()
+        # mini 段的高亮也清掉
+        try:
+            self.mini_bar.set_picked(None)
+        except Exception:
+            pass
+        # 通知主窗口还原赛道图（与 _on_mini_clicked 的还原路径同一套）
+        cb = getattr(self, "on_zoom_to_ncp", None)
+        if callable(cb):
+            try:
+                cb(None, None, "")
+            except Exception:
+                pass
+
+    def reset_zoom(self) -> None:
+        """
+        还原到整圈视图（2026-12-08 新增，配合 `zoom_to_range`）。
+
+        把 `limit_zoom` 的 1x~10x 限制装回去，并把范围设回完整一圈。
+        """
+        b = self._boxes.get("pedal")
+        if b is None:
+            return
+        self._zoomed_manual = False
+        btn = getattr(self, "btn_reset_zoom", None)
+        if btn is not None:
+            btn.setVisible(False)
+        try:
+            lap = self._solo or self._best or (
+                self._laps[0] if self._laps else None)
+            if self._xmode == "progress":
+                lo, hi = 0.0, 100.0
+            else:
+                end = self._curve_x_end(lap)
+                if end is None or end <= 0:
+                    end = max((l.lap_time_s for l in self._laps), default=1.0)
+                lo, hi = 0.0, max(1.0, end * 1.015)
+            b.limit_zoom(lo, hi, 1.0, self.MAX_ZOOM)
+            self._sync_sector_range()
+            self._info.setText("已还原整圈视图　·　把鼠标移到图上查看数值")
+        except Exception:
+            pass
+
+    @property
+    def is_zoomed(self) -> bool:
+        """当前是否是"手动缩放到某个区间"的状态（供主窗口决定按钮可见性）。"""
+        return bool(getattr(self, "_zoomed_manual", False))
+
+
     def _update_sectors(self, laps: list[Lap], prog: bool) -> None:
         """
         计算并显示分段条。
@@ -1154,9 +1363,79 @@ class PlotPanel(QWidget):
             txt += f"　位置 {lo * 100:.1f}%~{hi * 100:.1f}%"
             if self._mini_ref_lap is not None:
                 txt += f"　基准=第{self._mini_ref_lap.index}圈"
+            txt += "　·　点击缩放到该段"
             self._info.setText(txt)
         except Exception:
             pass
+
+    def _on_mini_clicked(self, idx: int) -> None:
+        """
+        点 mini sector 段（2026-12-08 新增，用户要求）。
+
+        - 点某段：曲线缩放到该段，并让赛道图也定位到该段的 ncp 区间
+        - 点已选中的段 / 点空白（idx=-1）：还原整圈
+
+        ⚠ 时间轴和进度轴都要能缩（见 `x_span_for_ncp`）：
+        时间轴用帧插值，进度轴直接 ncp×100。
+        """
+        if idx is None or idx < 0:
+            self.reset_zoom()
+            try:
+                self.mini_bar.set_picked(None)
+            except Exception:
+                pass
+            cb = getattr(self, "on_zoom_to_ncp", None)
+            if callable(cb):
+                cb(None, None, "")          # 通知赛道图还原
+            return
+        try:
+            seg = self.mini_bar._segs[idx]
+        except (IndexError, TypeError):
+            return
+        ncp_lo, ncp_hi, sec, dur, delta, _t_lo, _t_hi = seg
+        label = fmt_segment(idx, dur, delta, sec)
+        # 同步选中高亮：`_picked` 正常由 mousePressEvent 设，
+        # 但外部（自检、快捷键）也可能直接调本方法，这里兜一次，
+        # 保证"缩放到哪一段"和"哪一段高亮"永远一致。
+        try:
+            self.mini_bar.set_picked(idx)
+        except Exception:
+            pass
+        rng = self.x_span_for_ncp(ncp_lo, ncp_hi)
+        if rng is None:
+            self._info.setText(f"{label}　·　该段没有可用的帧数据")
+            return
+        if self.zoom_to_range(rng[0], rng[1], label):
+            # 赛道图联动：传 ncp 区间，主窗口转给 TrackPanel
+            cb = getattr(self, "on_zoom_to_ncp", None)
+            if callable(cb):
+                try:
+                    cb(float(ncp_lo), float(ncp_hi), label)
+                except Exception:
+                    pass
+
+    def zoom_to_corner(self, corner, label: str = "") -> bool:
+        """
+        曲线缩放到某个弯（2026-12-08 新增，弯道表点击用）。
+
+        `corner` 是 `core.corners.Corner`；用它的 ncp 区间换算到当前 X 轴。
+        返回是否成功（没有帧数据 / 区间落在本圈之外时返回 False，
+        调用方可以据此不改赛道图，避免两边状态不一致）。
+        """
+        try:
+            lo, hi = float(corner.ncp_start), float(corner.ncp_end)
+        except Exception:
+            return False
+        if not label:
+            try:
+                label = (f"T{corner.index} · {corner.grade_name} · "
+                         f"R{corner.radius_min:.0f}m")
+            except Exception:
+                label = ""
+        rng = self.x_span_for_ncp(lo, hi)
+        if rng is None:
+            return False
+        return self.zoom_to_range(rng[0], rng[1], label)
 
     def _mini_valid_laps(self, laps: list[Lap] | None = None) -> list[Lap]:
         """
@@ -1332,6 +1611,23 @@ class PlotPanel(QWidget):
         # 同步；但 `xLimits` 各自独立，逐行都设时后设的会在 linkedXChanged
         # 里按自己的旧 limits 反向覆盖。
         b["pedal"].limit_zoom(0.0, x_tmax, 1.0, self.MAX_ZOOM)
+        # ⚠ 重绘会把 X 范围重置成整圈（freeze_x / limit_zoom 都设了范围），
+        # 所以**手动缩放状态必须一起清掉**（2026-12-08）：
+        # 否则切圈/切主题后界面显示整圈，但「还原缩放」按钮还挂着，
+        # 点它等于什么都不做，用户会以为按钮坏了。
+        # 这是"重绘即重置缩放"的设计选择 —— 切了圈之后原来那个弯的
+        # 时刻位置也变了，保留缩放反而对不上。
+        self._zoomed_manual = False
+        btn = getattr(self, "btn_reset_zoom", None)
+        if btn is not None:
+            btn.setVisible(False)
+        # mini 段的选中高亮同样要清：它标记的是"当前缩放对应的那一段"，
+        # 缩放没了高亮还留着，会让人以为曲线还停在那一段（2026-12-08）。
+        try:
+            if self.mini_bar.picked is not None:
+                self.mini_bar.set_picked(None)
+        except Exception:
+            pass
         for key in ("gear", "ers", "pwr"):
             try:
                 b[key].vb.setLimits()      # 联动轴清空旧限制，只跟随
@@ -1361,6 +1657,10 @@ class PlotPanel(QWidget):
         self._build_legend()
         self._update_sectors(laps, prog)
         self._update_mini_sectors(laps, prog)
+        # 弯道底纹：必须在曲线画完之后（否则会被 clear_items 清掉），
+        # 且要在 _apply_focus 之后（聚焦时只显示一行，多画的 region
+        # 挂在隐藏的 vb 上不影响，但清/建要成对，所以放最后统一做）
+        self._apply_corner_shade()
 
         # ⚠ 再延迟对齐一次。
         #
@@ -1507,6 +1807,156 @@ class PlotPanel(QWidget):
                     brush=_brush(C["ers_reg"], 0.09), pen=pg.mkPen(None))
                 reg.setZValue(-50)
                 self._boxes[key].add(self._boxes[key].vb, reg)
+
+    # --------------------------------------------------------- 弯道底纹
+    # 弯区间的分级色 —— 与 TrackPanel.CORNER_COLORS 同一套口径，
+    # 这样"赛道图上哪个颜色"和"曲线上哪块底纹"能对上号。
+    CORNER_SHADE = {
+        "hairpin": "#ff3b30",     # 红
+        "slow": "#ff9500",        # 橙
+        "medium": "#ffcc00",      # 黄
+        "fast": "#34c759",        # 绿
+        "sweeper": "#5ac8fa",     # 浅蓝
+    }
+
+    def set_corners(self, corners) -> None:
+        """
+        注入当前赛道的弯道（由主窗口从 `corners_for_session()` 拿到）。
+
+        空列表 = 该赛道没有 AI 线（60 个赛道里 59 个有），
+        此时不打底纹，也不报错 —— 界面上只是没有色块。
+        """
+        self._corners = list(corners or [])
+
+    def set_corner_shade(self, on: bool) -> None:
+        """弯道底纹开关（用户勾选）。"""
+        on = bool(on)
+        if on == self._shade_corners:
+            return
+        self._shade_corners = on
+        if self._sess is not None and self._laps:
+            self.draw(self._sess, self._laps, self._best)
+        else:
+            self._apply_corner_shade()
+
+    def _corner_spans(self, lap: Lap, prog: bool
+                      ) -> list[tuple[float, float, str]]:
+        """
+        把弯道的 ncp 区间换算成 X 轴上的 (x0, x1, grade) 列表。
+
+        ⚠ 两个坑
+        --------
+        ① **圈首不一定在 ncp=0**（2026-12-04 摩纳哥实测 0.9985）。
+           弯的 ncp 是 AI 线的绝对进度 0..1，而当前这圈数据的展开进度
+           可能是 0.9985~1.9985。直接拿弯的 0.5 去插值会落到数据范围外。
+           做法：给弯的 ncp 试加整数偏移（0 / ±1），取落在数据范围内的那个。
+
+        ② **时间轴要用帧插值，不能按比例换算**。
+           X 轴是"圈内时间"，弯在哪个时刻取决于车速 —— 直道和弯道的
+           时间/进度比例完全不同，按比例换算会把底纹整体错位。
+        """
+        if lap is None or len(lap.frames) < 3:
+            return []
+        fs = lap.frames
+        ncp = np.asarray([f.ncp for f in fs], dtype=float)
+        t = np.asarray([f.t - fs[0].t for f in fs], dtype=float)
+
+        # 展开回绕（与 core/session._unroll_ncp 同口径：后值比前值小 0.5 以上算回绕）
+        base = 0.0
+        xs = np.empty_like(ncp)
+        prev = ncp[0]
+        xs[0] = ncp[0]
+        for i in range(1, len(ncp)):
+            if ncp[i] < prev - 0.5:
+                base += 1.0
+            xs[i] = base + ncp[i]
+            prev = ncp[i]
+        # 去掉重复 x（停车时 ncp 不变），否则 np.interp 会取到首值
+        keep = np.concatenate(([True], np.diff(xs) > 1e-9))
+        xs, t = xs[keep], t[keep]
+        if len(xs) < 3:
+            return []
+        lo, hi = float(xs[0]), float(xs[-1])
+
+        out: list[tuple[float, float, str]] = []
+        for c in self._corners:
+            a, b = float(c.ncp_start), float(c.ncp_end)
+            if b <= a:
+                continue
+            # 选偏移量，让区间落进数据范围
+            pick = None
+            for off in (0, -1, 1, -2, 2):
+                if lo - 1e-9 <= a + off and b + off <= hi + 1e-9:
+                    pick = off
+                    break
+            if pick is None:
+                continue
+            a2, b2 = a + pick, b + pick
+            if prog:
+                # 进度轴：X 就是 ncp×100（与 _draw_lap 的口径一致）
+                x0, x1 = a2 * 100.0, b2 * 100.0
+            else:
+                x0 = float(np.interp(a2, xs, t))
+                x1 = float(np.interp(b2, xs, t))
+            if x1 <= x0:
+                continue
+            out.append((x0, x1, c.grade))
+        return out
+
+    def _apply_corner_shade(self) -> None:
+        """
+        在四联图上画弯道底纹（2026-12-08 新增，HANDOVER 第 8 节 ②）。
+
+        为什么要做
+        ----------
+        主曲线上只看得到油门/刹车/速度，看不出"这个刹车点对应哪个弯"。
+        把弯区间在四行图上打成淡色底纹，就能一眼对上 ——
+        尤其配合右栏弯道表（点行定位到弯）时，两边能互相印证。
+
+        为什么画在**四行**而不是只画 pedal 行
+        ------------------------------------
+        弯速下降体现在速度（gear 行右轴）、ERS 回收体现在 pwr 行。
+        只画一行的话另外三行对不上位置，读起来还得靠脑补。
+
+        颜色 = 分级色（与赛道图同一套），alpha 很低（0.07）：
+        底纹只是背景参照，不能盖住曲线本身。
+        """
+        # 先清掉上一轮的底纹
+        for reg in self._corner_regions:
+            for key in ("pedal", "gear", "ers", "pwr"):
+                box = self._boxes.get(key)
+                if box is None:
+                    continue
+                try:
+                    box.vb.removeItem(reg)
+                except Exception:
+                    pass
+        self._corner_regions = []
+
+        if not self._shade_corners or not self._corners:
+            return
+        lap = self._solo or self._best or (
+            self._laps[0] if self._laps else None)
+        if lap is None:
+            return
+        prog = self._xmode == "progress"
+        try:
+            spans = self._corner_spans(lap, prog)
+        except Exception:
+            return
+        for x0, x1, grade in spans:
+            col = self.CORNER_SHADE.get(grade, "#ffcc00")
+            for key in ("pedal", "gear", "ers", "pwr"):
+                box = self._boxes.get(key)
+                if box is None:
+                    continue
+                reg = pg.LinearRegionItem(
+                    values=(x0, x1), movable=False,
+                    brush=_brush(col, 0.07), pen=pg.mkPen(None))
+                # 比维修区底纹（-50）更靠后，两者重叠时维修区仍看得见
+                reg.setZValue(-60)
+                box.add(box.vb, reg)
+                self._corner_regions.append(reg)
 
     # --------------------------------------------------------- 图例
     def _build_legend(self) -> None:

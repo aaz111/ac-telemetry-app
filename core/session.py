@@ -52,6 +52,28 @@ class Frame:
     accGx: float = 0.0      # 横向
     accGy: float = 0.0      # 垂直
     accGz: float = 0.0      # 纵向
+    # 车身姿态（2026-12-08 新增，来自 physics）
+    #
+    # 为什么单独加这三个
+    # ----------------
+    # 之前只有 accG（加速度），那是"力"不是"姿态"：刹车时 accGz 变大
+    # 说明在减速，但**看不出车头低了多少**。姿态角是车身的几何状态，
+    # 用来判断悬挂软硬、配重、下压力是否正常：
+    #   pitch 负=点头（刹车）、正=抬头（加速）—— 单位 rad
+    #   roll  过弯侧倾，配合 accGx 能看出侧倾刚度
+    #   heading 车身朝向，与轨迹切向的差就是**漂移角**（甩尾量）
+    #
+    # ⚠ 单位是**弧度**，不是度（AC 原始值）。画图时自行换算。
+    # ⚠ 老存档（parsed 格式，v2.3.3 之前）没有这三个键，读出来是 0.0 ——
+    #   0 是合法值（水平），所以不能靠"==0"判缺数据，
+    #   要用 `has_attitude` 判断（见 Session 的属性）。
+    pitch: float = 0.0
+    roll: float = 0.0
+    heading: float = 0.0
+    # 四轮滑移率（physics.wheelSlip，顺序：左前 右前 左后 右后）
+    # 0=纯滚动，1=完全打滑。**这是判断轮胎是否超出抓地极限的直接依据**，
+    # 比 accG 更能说明"车还有没有余量"。
+    wheelSlip: tuple[float, ...] = ()
     # 轮胎（顺序：左前 右前 左后 右后）
     tyresPressure: tuple[float, ...] = ()
     tyresCoreTemp: tuple[float, ...] = ()
@@ -318,6 +340,12 @@ class Session:
     static_hex: str = ""
     # 诊断
     warnings: list[str] = field(default_factory=list)
+    # 姿态数据的来源（2026-12-08）。空串 = 这份数据**没有**姿态字段，
+    # 非空 = 有（值是 "raw" / "parsed"）。为什么不用"值是否为 0"判断，
+    # 见 `has_attitude` 的说明 —— 水平直道上 pitch/roll 本来就接近 0。
+    attitude_source: str = ""
+    # 四轮滑移率的来源（同上，值是 "raw" / "parsed"）
+    wheel_slip_source: str = ""
 
     # -- 识别 ---------------------------------------------------------
     @property
@@ -337,6 +365,28 @@ class Session:
     @property
     def is_hybrid(self) -> bool:
         return self.static.hasHybrid
+
+    @property
+    def has_attitude(self) -> bool:
+        """
+        这份数据有没有车身姿态（pitch/roll/heading）。
+
+        ⚠ **不能用"值是否为 0"判断**（2026-12-08）
+        ----------------------------------------
+        水平直道上 pitch/roll 本来就接近 0，heading 也可能恰好为 0。
+        而 v2.3.3 之前的 parsed 存档**根本没有这三个键**，读出来也是 0.0。
+        两者数值一样，含义完全不同 —— 前者是真数据，后者是缺数据。
+
+        所以判据只能是"文件里有没有记录过"：parsed 格式看 `parsed` 里
+        有没有 `pitch` 键（载入时记进 `attitude_source`）；
+        raw 格式必然有（physics 结构体里就有），恒为 True。
+        """
+        return bool(getattr(self, "attitude_source", ""))
+
+    @property
+    def has_wheel_slip(self) -> bool:
+        """这份数据有没有四轮滑移率（判据同 `has_attitude`）。"""
+        return bool(getattr(self, "wheel_slip_source", ""))
 
     def summary(self) -> dict:
         return {
@@ -657,6 +707,10 @@ def load_session(path: str | Path) -> Session:
             tyresTempI=p.tyreTempI, tyresTempM=p.tyreTempM,
             tyresTempO=p.tyreTempO, tyresWear=p.tyreWear,
             brakeTemp=p.brakeTemp,
+            # 车身姿态 + 四轮滑移率（2026-12-08）：raw 格式带完整
+            # physics 结构体，这些字段一定有，直接取。
+            pitch=p.pitch, roll=p.roll, heading=p.heading,
+            wheelSlip=p.wheelSlip,
         )
         # 纵向加速度（m/s^2）
         dt = f.t - prev_t
@@ -665,6 +719,9 @@ def load_session(path: str | Path) -> Session:
         prev_kmh, prev_t = p.speedKmh, f.t
         sess.frames.append(f)
 
+    # raw 格式的 physics 结构体必然带姿态与滑移率，直接标记来源
+    sess.attitude_source = "raw"
+    sess.wheel_slip_source = "raw"
     _split_laps(sess)
     _collect_warnings(sess)
     return sess
@@ -681,6 +738,14 @@ def _load_from_parsed(sess: Session, rec: dict) -> None:
     n = len(p.get("kmh", []))
     if not ts or len(ts) != n:
         ts = [i / sess.rate_hz for i in range(n)]
+
+    # 姿态 / 滑移率：**按"键在不在"判有没有**（2026-12-08）。
+    # v2.3.3 及更早的实时存档没有这些键，读出来会是 0.0/()，
+    # 与"水平直道上的真 0"分不开 —— 所以记来源，不靠值判断。
+    has_att = "pitch" in p and "roll" in p and "heading" in p
+    has_slip = "wheelSlip" in p
+    sess.attitude_source = "parsed" if has_att else ""
+    sess.wheel_slip_source = "parsed" if has_slip else ""
 
     def g(key, i, default=0.0):
         a = p.get(key)
@@ -711,6 +776,9 @@ def _load_from_parsed(sess: Session, rec: dict) -> None:
             tyresTempO=tuple(g("tyresTempO", i, ())),
             tyresWear=tuple(g("tyresWear", i, ())),
             brakeTemp=tuple(g("brakeTemp", i, ())),
+            # 车身姿态 + 四轮滑移率（2026-12-08 新增字段，老存档缺省 0/空）
+            pitch=g("pitch", i), roll=g("roll", i), heading=g("heading", i),
+            wheelSlip=tuple(g("wheelSlip", i, ())),
         )
         dt = f.t - prev_t
         if dt > 1e-6:

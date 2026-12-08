@@ -20,7 +20,7 @@ mini sector 条：25 个细分段的用时对照，放在原 sector 条**上方*
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QRectF, Qt
+from PySide6.QtCore import QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
@@ -38,7 +38,15 @@ class MiniSectorBar(QWidget):
     `delta` 是相对基准圈同段的秒差（正=更慢），None 表示无基准。
     `t_lo/t_hi` 是该段的起止时刻（秒，相对圈首），时间轴上用它，
     不能用 ncp 换算 —— 见 `_to_x` 的说明。
+
+    信号
+    ----
+    `segmentClicked(int)`：点了第 i 段（0 起）。点击后 PlotPanel 会把
+    曲线缩放到该段，并让赛道图也定位到该段的 ncp 区间（2026-12-08 新增）。
+    `segmentClicked` 传 -1 表示点了空白处（用于还原）。
     """
+
+    segmentClicked = Signal(int)
 
     HEIGHT = 20
     CORNER_R = 4.0        # 格子圆角半径（略大于 2px，视觉上更明显）
@@ -54,9 +62,11 @@ class MiniSectorBar(QWidget):
         self._fullhi = 1.0
         self._use_time = True          # True=时间轴, False=进度轴
         self._hover: int | None = None
+        self._picked: int | None = None   # 点击选中的段（高亮显示）
         self.setMinimumHeight(self.HEIGHT)
         self.setMaximumHeight(self.HEIGHT)
         self.setMouseTracking(True)
+        self.setCursor(Qt.PointingHandCursor)
 
     # ------------------------------------------------------------ 数据
     def set_alignment(self, left: float, right: float) -> None:
@@ -98,11 +108,22 @@ class MiniSectorBar(QWidget):
         self._vis = None
         self._total = None
         self._hover = None
+        self._picked = None
         self.update()
 
     @property
     def count(self) -> int:
         return len(self._segs)
+
+    @property
+    def picked(self) -> int | None:
+        """当前被点选的段序号（None = 未选中）。"""
+        return self._picked
+
+    def set_picked(self, idx: int | None) -> None:
+        """外部设置选中段（用于"再点一次取消"后同步高亮）。"""
+        self._picked = idx
+        self.update()
 
     # ------------------------------------------------------------ 换算
     def _to_x(self, i: int, x0: float, w: float) -> tuple[float, float]:
@@ -188,7 +209,9 @@ class MiniSectorBar(QWidget):
                 continue
             # 段色（半透明压深底，不刺眼）
             col = self._seg_color(delta)
-            col.setAlpha(215 if self._hover == i else 175)
+            picked = (self._picked == i)
+            hovered = (self._hover == i)
+            col.setAlpha(235 if picked else (215 if hovered else 175))
             # 圆角 4px（视觉上明显但不会变成胶囊）。段变窄时半径要跟着
             # 缩：半径取「段宽/2 - 0.5」和「格子高/2」的较小值，
             # 否则窄段的圆角会吃掉整个格子，看起来像一条虚化的细线
@@ -198,6 +221,13 @@ class MiniSectorBar(QWidget):
             p.setPen(Qt.NoPen)
             p.setBrush(col)
             p.drawRoundedRect(QRectF(pa, top, max(1.0, pb - pa), hgt), r, r)
+            # 选中段：加一圈亮边框，一眼看出"曲线现在缩放在这一段"
+            if picked:
+                p.setPen(QPen(QColor(C["text"]), 1.4))
+                p.setBrush(Qt.NoBrush)
+                p.drawRoundedRect(
+                    QRectF(pa + 0.7, top + 0.7,
+                           max(1.0, pb - pa) - 1.4, hgt - 1.4), r, r)
             # 分隔线：太密时省略，避免糊成一片
             if pb - pa > 6:
                 p.setPen(QPen(QColor(C["plotbg"]), 1))
@@ -249,6 +279,33 @@ class MiniSectorBar(QWidget):
             if a <= px <= b:
                 return i
         return None
+
+    def mousePressEvent(self, ev) -> None:                  # noqa: N802
+        """
+        点击某段 → 发 `segmentClicked(i)`；点空白 → 发 -1（还原）。
+
+        为什么要点击（2026-12-08 用户要求）
+        ----------------------------------
+        原来只有悬停高亮 + 信息栏文字，用户看到"这一段慢了 0.4 s"却
+        没法直接去看那一段的曲线。点击后曲线缩放到该段，配合赛道图
+        定位，就是"发现问题 → 立刻看细节"的完整链路。
+
+        ⚠ 只响应左键：右键在 pyqtgraph 里是菜单，这里不该抢。
+        """
+        if ev.button() != Qt.LeftButton:
+            return
+        x0, x1 = self._left, self._right
+        w = max(1.0, x1 - x0)
+        hit = self.segment_at(ev.position().x())
+        # 点已选中的段 → 取消（与弯道表"再点同一行恢复整圈"同一手感）
+        if hit is not None and hit == self._picked:
+            self._picked = None
+            self.update()
+            self.segmentClicked.emit(-1)
+            return
+        self._picked = hit
+        self.update()
+        self.segmentClicked.emit(hit if hit is not None else -1)
 
 
 def fmt_segment(i: int, dur: float, delta: float | None,

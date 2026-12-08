@@ -45,6 +45,14 @@ a = Analysis(
         "PySide6.QtCore",
         "PySide6.QtGui",
         "PySide6.QtWidgets",
+        # ⚠ core.corners 目前**只在 --selftest 的函数体内被 import**
+        # （app.py 的 `_corners()`），PyInstaller 的静态分析不一定能追到
+        # 函数作用域里的延迟导入。不显式声明的话，可能出现
+        # "源码能自检通过、exe 里 SELFTEST corners FAIL" 的情况
+        # —— 正是 6.23b 那类"改了源码没进包"的坑。
+        # 等弯道识别接进 UI 后（顶层 import）这行仍可保留，无害。
+        "core.corners",
+        "core.ai_line",
     ],
     hookspath=[],
     hooksconfig={},

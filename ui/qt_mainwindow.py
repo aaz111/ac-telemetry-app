@@ -8,13 +8,14 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import (QColor, QFont, QIcon, QPainter, QPainterPath,
-                           QPalette, QPen)
+from PySide6.QtGui import (QBrush, QColor, QFont, QIcon, QPainter,
+                           QPainterPath, QPalette, QPen)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,
                                QComboBox,
                                QFrame, QHBoxLayout, QHeaderView, QLabel,
                                QMainWindow, QMenu, QPushButton, QRadioButton,
-                               QSizePolicy, QStackedWidget, QTabWidget,
+                               QSizePolicy, QSplitter, QStackedWidget,
+                               QStyledItemDelegate, QTabWidget,
                                QTreeWidget,
                                QTreeWidgetItem, QVBoxLayout, QWidget)
 
@@ -25,6 +26,7 @@ from core.records import (best_file_for, get_record, load_records,
 from core.session import (Lap, Session, app_root, data_dir, fmt_laptime,
                           fmt_sector, lap_sectors, load_session)
 from .delta_panel import DeltaPanel
+from .attitude_panel import AttitudePanel
 from .qt_live_panel import LivePanel
 from .qt_plots import GGPanel, PlotPanel, TyrePanel
 from .theme import (C, MODE_DARK, MODE_LIGHT, MODE_NAMES, MODE_AUTO,
@@ -671,6 +673,61 @@ class RoundRowTree(QTreeWidget):
             painter.restore()
 
 
+class SectorBlockDelegate(QStyledItemDelegate):
+    """
+    S1/S2/S3 列：把"用时数值"画成**色块**而不是文字。
+
+    为什么改（2026-12-07 用户要求）
+    ----------------------------
+    左栏要从 440px 缩到 330px（原来的 75%），而 `2:59.033` 这种
+    内容在 74px 列宽下勉强能放，缩到 330 后三列合计放不下。
+    用户提出改成"仅显示色块"——正好同时解决宽度和可读性：
+    色块一眼看出哪段快/慢，具体秒数在下方「圈详情」里有。
+
+    颜色沿用成绩四色（紫=刷新历史 / 绿=本次最快 / 黄=未刷新 / 青=维修区），
+    与曲线底部 sector 条的口径一致。
+
+    画法：在单元格内画一个**圆角实心块**，占满可用宽高（留 3px 内缩），
+    数据不足（该段没跑完）时画一个细的灰色描边空框。
+    """
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._colors: dict[tuple[int, int], QColor] = {}
+
+    def set_color(self, row: int, col: int, color: QColor | None) -> None:
+        if color is None:
+            self._colors.pop((row, col), None)
+        else:
+            self._colors[(row, col)] = color
+
+    def clear_colors(self) -> None:
+        self._colors.clear()
+
+    def paint(self, painter, option, index) -> None:
+        # 选中行背景由 RoundRowTree.drawRow 画，这里只画色块
+        col = index.column()
+        row = index.row()
+        color = self._colors.get((row, col))
+        r = option.rect
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        inner = QRectF(r.x() + 4, r.y() + 6, max(1, r.width() - 8),
+                       max(1, r.height() - 12))
+        if color is None:
+            # 该段没有数据：画灰色描边空框，表示"没跑完"
+            pen = QPen(QColor(C["text_dim"]))
+            pen.setWidth(1)
+            painter.setPen(pen)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRoundedRect(inner.adjusted(1, 1, -1, -1), 3, 3)
+        else:
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QBrush(color))
+            painter.drawRoundedRect(inner, 3, 3)
+        painter.restore()
+
+
 class App(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -798,7 +855,11 @@ class App(QMainWindow):
             pass
 
         # 面板重绘（内部会重建坐标轴 → 用新色板重新上色）
-        for w in (self.plots, self.tyres, self.gg, self.track, self.delta,
+        # 注意 track_side（主曲线页右栏）也要一起刷，否则切主题后
+        # 右栏还是旧底色 —— 它的底图缓存键带主题，必须重画。
+        # （2026-12-08：独立的 self.track 页签已删除，只剩 track_side）
+        for w in (self.plots, self.tyres, self.gg,
+                  getattr(self, "track_side", None), self.delta,
                   getattr(self, "live_panel", None)):
             if w is None:
                 continue
@@ -937,9 +998,11 @@ class App(QMainWindow):
         root.addLayout(body, 1)
 
         left = self._build_left()
-        # iOS 风格留白更大，列宽也按内容给足
-        # （列合计 34+78+74×3+62 = 396，加 padding 24 + 滚动条 8）
-        left.setFixedWidth(440)
+        # 左栏宽度 = 原来 440 的约 75%（2026-12-07 用户要求缩减）。
+        # 缩减的前提是 S1/S2/S3 三列从"数值"改成"色块"（见 _build_left），
+        # 否则 `2:59.033` 这种内容在窄栏里必然被省略。
+        # 265 = 列宽合计 256 + 内边距（见 _build_left 的注释）
+        left.setFixedWidth(265)
         body.addWidget(left, 0)
 
         body.addWidget(self._build_right(), 1)
@@ -1126,21 +1189,34 @@ class App(QMainWindow):
         # 导致左侧卡片只有 368px 宽时，前几列被挤到显示省略号
         # （S1 显示成 "2:59…"）。现在按内容给死宽度。
         #
-        # 宽度实测依据（Consolas 8pt，`2:59.033` 这种最长内容）：
-        #   S1/S2/S3 需要 70px 才不省略；用时 `8:33.856` 需要 72px。
-        # 合计 32+72+70×3+62+62 = 438 > 侧栏 396 —— 所以侧栏加宽到 470。
+        # 2026-12-07 改：S1/S2/S3 从"数值"改成"色块"（SectorBlockDelegate），
+        # 三列不需要放 `2:59.033` 了，宽度从 74 降到 30；左栏因此
+        # 440 → 330（原来的 75%）。
+        # 2026-12-08 改：继续压缩到 265px（原 440 的 60%）。
+        # 空间来源：
+        #   - S1/S2/S3 已是色块（74→22×3，省 156）
+        #   - 状态列 66→58（「数据异常」44px + 内边距刚好）
+        #   - 来源列 46→38（只在跨文件时显示）
+        #   - 圈 30→26、用时 74→68
+        #   合计 34+68+22×3+58+32 = 258，加内边距约 265
+        # ⚠ 圈列必须 >=34：实测「10圈」需 23px + 左右内边距，
+        #   26 时被截成「1.」（截图确认）。
         for c in range(7):
             hdr.setSectionResizeMode(c, QHeaderView.Fixed)
         self.tree.setColumnWidth(0, 34)     # 圈
-        self.tree.setColumnWidth(1, 78)     # 用时
+        self.tree.setColumnWidth(1, 68)     # 用时
         for c in (2, 3, 4):
-            self.tree.setColumnWidth(c, 74)  # S1/S2/S3
-        self.tree.setColumnWidth(5, 62)     # 状态
-        self.tree.setColumnWidth(6, 64)     # 来源
+            self.tree.setColumnWidth(c, 22)  # S1/S2/S3（色块）
+        self.tree.setColumnWidth(5, 58)     # 状态
+        self.tree.setColumnWidth(6, 32)     # 来源
         # "来源"列只在跨文件对比时才有内容，平时隐藏
         self.tree.setColumnHidden(6, True)
         # 右侧多余的宽度不要拉伸某列，留白即可
         self.tree.header().setStretchLastSection(False)
+        # S1/S2/S3 用色块渲染（数值改色块，见 SectorBlockDelegate）
+        self._sec_delegate = SectorBlockDelegate(self.tree)
+        for c in (2, 3, 4):
+            self.tree.setItemDelegateForColumn(c, self._sec_delegate)
         hdr.setSectionsClickable(True)
         hdr.sectionClicked.connect(self._on_header_clicked)
         self.tree.itemSelectionChanged.connect(self._on_select)
@@ -1158,8 +1234,10 @@ class App(QMainWindow):
             quick.addWidget(b, 1)
         lay.addLayout(quick)
 
-        tip = QLabel("点表头「圈」/「用时」/「S1·S2·S3」: 逐圈单独显示，再点回叠加\n"
-                     "点表头「状态」: 叠加 ⇄ 只看最快圈")
+        # 2026-12-08：栏宽压到 265 后，原文案（两行完整说明）会折成 4~5 行
+        # 挤占表格空间。改成简短版，详细用法见 README。
+        tip = QLabel("点表头：圈/用时/S1-S3 逐圈单显\n"
+                     "状态：叠加 ⇄ 只看最快圈")
         tip.setObjectName("DimSmall")
         # 这些说明性文字**必须给足高度**：左侧卡片里树表是 stretch 的，
         # 空间不够时 Qt 会把它们压到最小并互相重叠
@@ -1217,8 +1295,10 @@ class App(QMainWindow):
         bar = QHBoxLayout()
         bar.setSpacing(12)
 
-        self.nb = SegmentControl(["主曲线", "轮胎", "G-G", "赛道俯视",
-                                  "差值", "● 实时"])
+        # 2026-12-08：**删除「赛道俯视」页签** —— 赛道图已并入主曲线页
+        # 右栏（上下两部分：上=赛道图 / 下=弯道表），不需要再单独占一页。
+        self.nb = SegmentControl(["主曲线", "轮胎", "G-G", "差值", "姿态",
+                                  "● 实时"])
         self.nb.setFixedWidth(520)
         bar.addWidget(self.nb)
 
@@ -1253,22 +1333,259 @@ class App(QMainWindow):
         self.stack = QStackedWidget()
         lay.addWidget(self.stack, 1)
 
+        # 主曲线页 = 两栏：左曲线 + 右赛道俯视（2026-12-07 用户要求）
+        #
+        # 为什么不直接把 TrackPanel 塞进主曲线页的布局里
+        # --------------------------------------------
+        # TrackPanel 还要作为独立的「赛道俯视」页签使用（那边是整页显示）。
+        # 一个 QWidget 不能同时挂在两个布局里，所以主曲线页里的右栏
+        # **另建一个 TrackPanel 实例**。两个实例各自维护自己的缓存，
+        # 但数据源（Session）是同一个，画的内容一致。
         self.plots = PlotPanel()
-        self.stack.addWidget(self.plots)
+        # 右栏 = 赛道图 + 弯道表（上下分栏），见 _build_track_side()
+        self.track_side = TrackPanel()
+        self.corner_table = None            # 在 _build_track_side 里建
+        right = self._build_track_side(self.track_side)
+        # 点赛道图 → 全屏（占满整个页面区域，含左曲线位置）
+        self.track_side.on_fullscreen_toggle = self._toggle_track_fullscreen
+        # 曲线缩放到某段 ncp 时 → 赛道图跟着定位（mini sector 点击，2026-12-08）
+        self.plots.on_zoom_to_ncp = self._on_plot_zoom_to_ncp
+        self._plots_page = self._pair_plots_track(self.plots, right)
+        self.stack.addWidget(self._plots_page)
         self.tyres = TyrePanel()
         self.stack.addWidget(self.tyres)
         self.gg = GGPanel()
         self.stack.addWidget(self.gg)
-        self.track = TrackPanel()
-        self.stack.addWidget(self.track)
+        # 「赛道俯视」页签已删除（2026-12-08），不再有独立的 self.track
         self.delta = DeltaPanel()
         self.stack.addWidget(self.delta)
+        # 车身姿态页（2026-12-08 新增）：俯仰/侧倾/漂移角/四轮滑移率
+        self.attitude = AttitudePanel()
+        self.stack.addWidget(self.attitude)
         self.live_panel = LivePanel()
         self.stack.addWidget(self.live_panel)
 
         self.nb.currentChanged.connect(self._on_tab_changed)
 
         return wrap
+
+    @staticmethod
+    def _pair_plots_track(plots: QWidget, track: QWidget) -> QWidget:
+        """
+        主曲线页的两栏容器：左曲线 / 右（赛道图 + 弯道表）。
+
+        用 QSplitter 而不是固定比例 —— 用户可能想临时把某一边拉大。
+        初始 58:42（右栏内容变多，比之前 62:38 略宽）。
+        """
+        sp = QSplitter(Qt.Horizontal)
+        # 全屏赛道图时要把左栏压到 0，所以必须允许折叠
+        # （否则 setSizes([0, ...]) 会被最小宽度挡住，看起来"点不动"）
+        sp.setChildrenCollapsible(True)
+        sp.addWidget(plots)
+        sp.addWidget(track)
+        sp.setStretchFactor(0, 58)
+        sp.setStretchFactor(1, 42)
+        sp.setSizes([580, 420])
+        return sp
+
+    def _build_track_side(self, track_panel: QWidget) -> QWidget:
+        """
+        右栏容器：**上=赛道图 / 下=弯道表**（2026-12-08 用户要求）。
+
+        为什么上下分而不是左右
+        --------------------
+        右栏本身已经很窄（约 42% 宽），再左右分会把赛道图压扁。
+        上下分栏能让赛道图保持接近方形，弯道表用固定高度。
+
+        交互
+        ----
+        - 赛道图：点击 → 全屏（与主曲线"点图放大"一致的手感）
+        - 弯道表：单击某行 → 赛道图缩放到那个弯的包围盒
+        """
+        box = QSplitter(Qt.Vertical)
+        box.setChildrenCollapsible(False)
+
+        # 赛道图窄，色标占 60px 太浪费；右栏只看走线形状
+        try:
+            track_panel.cbar.setVisible(False)
+            track_panel.cbar.setFixedWidth(0)
+        except Exception:
+            pass
+        box.addWidget(track_panel)
+
+        # ---- 弯道表
+        wrap = QFrame()
+        wrap.setObjectName("Card")
+        vl = QVBoxLayout(wrap)
+        vl.setContentsMargins(8, 6, 8, 6)
+        vl.setSpacing(4)
+
+        # 标题行：标题 + 弯速开关 + 退出全屏按钮（全屏时才显示）
+        # ⚠ 全屏后赛道图占满整个页面，用户不知道能点哪里退出
+        # （2026-12-08 实测反馈："只能靠拖动，上手有难度"）。
+        # 给一个明确的按钮比"再点一次图"可靠。
+        head = QHBoxLayout()
+        head.setSpacing(6)
+        t = QLabel("弯道")
+        t.setObjectName("SectionTitle")
+        head.addWidget(t)
+
+        # 弯速统计开关（2026-12-08 新增，HANDOVER 第 8 节 ③）。
+        # 默认开；关掉后表格回到 5 列（弯号/半径/分级/方向/长度），
+        # 右栏特别窄时可以用它腾出空间。
+        self.chk_corner_speed = QCheckBox("弯速")
+        self.chk_corner_speed.setObjectName("DimSmall")
+        self.chk_corner_speed.setChecked(True)
+        self.chk_corner_speed.setToolTip(
+            "在弯道表里显示当前圈的入弯速 / 弯内最低速 / 出弯速（km/h）。\n"
+            "基准圈 = 单独显示的圈 → 本次最快圈 → 第一个有效圈。\n"
+            "点某一行可在下方看到该弯**各圈**的最低速范围。")
+        self.chk_corner_speed.toggled.connect(self._on_corner_speed_toggled)
+        head.addWidget(self.chk_corner_speed)
+
+        # 弯道底纹开关（2026-12-08 新增，HANDOVER 第 8 节 ②）。
+        # 在四联图上把弯区间打成淡色底纹，一眼看出刹车点对应哪个弯。
+        self.chk_corner_shade = QCheckBox("底纹")
+        self.chk_corner_shade.setObjectName("DimSmall")
+        self.chk_corner_shade.setChecked(True)
+        self.chk_corner_shade.setToolTip(
+            "在主曲线四联图上把每个弯的区间打成淡色底纹（按分级着色）。\n"
+            "这样能一眼看出某个刹车点/最低速对应哪个弯。")
+        self.chk_corner_shade.toggled.connect(self._on_corner_shade_toggled)
+        head.addWidget(self.chk_corner_shade)
+
+        head.addStretch(1)
+        self.btn_exit_full = QPushButton("退出全屏")
+        self.btn_exit_full.setObjectName("DimSmall")
+        self.btn_exit_full.setMinimumHeight(24)
+        self.btn_exit_full.setVisible(False)
+        self.btn_exit_full.clicked.connect(self._toggle_track_fullscreen)
+        head.addWidget(self.btn_exit_full)
+        vl.addLayout(head)
+
+        self.corner_table = QTreeWidget()
+        self._set_corner_columns(True)
+        self.corner_table.setRootIsDecorated(False)
+        self.corner_table.setAlternatingRowColors(False)
+        self.corner_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.corner_table.setUniformRowHeights(True)
+        self.corner_table.setFont(QFont(MONO_FONT, 8))
+        self.corner_table.setMaximumHeight(190)
+        self.corner_table.itemClicked.connect(self._on_corner_clicked)
+        vl.addWidget(self.corner_table, 1)
+
+        self.lbl_corner_hint = QLabel("点行 → 地图缩放到该弯")
+        self.lbl_corner_hint.setObjectName("DimSmall")
+        vl.addWidget(self.lbl_corner_hint)
+
+        # 弯速跨圈对比（2026-12-08 新增）：点某一行时在这里显示该弯
+        # 在各圈的最低速，用来看"哪个弯在哪一圈掉得最多"。
+        # 单独一行而不是塞进表里 —— 表只有 5~8 列、右栏又窄，
+        # 再挤会看不清；而且这是"点某行才有的详情"，和圈详情同理。
+        self.lbl_corner_speed = QLabel("")
+        self.lbl_corner_speed.setObjectName("DimSmall")
+        self.lbl_corner_speed.setWordWrap(True)
+        vl.addWidget(self.lbl_corner_speed)
+
+        box.addWidget(wrap)
+        box.setStretchFactor(0, 70)
+        box.setStretchFactor(1, 30)
+        box.setSizes([700, 200])
+        return box
+
+    def _set_corner_columns(self, with_speed: bool) -> None:
+        """
+        弯道表的列集合（2026-12-08 新增「弯速」开关）。
+
+        with_speed=True  → 8 列：弯 / 半径 / 分级 / 方向 / 长度 / 入弯 / 最低 / 出弯
+        with_speed=False → 5 列：弯 / 半径 / 分级 / 方向 / 长度（原样）
+
+        为什么弯速是**三列**而不是一列
+        ----------------------------
+        只看最低速看不出"这个弯是刹车吃掉的还是出弯没速度"：
+        入弯 300 / 最低 90 / 出弯 100 是重刹发夹，
+        入弯 120 / 最低 90 / 出弯 250 是慢慢带起来的连续弯。
+        两者最低速可能一样，处理方式完全不同。
+        """
+        n = 8 if with_speed else 5
+        self.corner_table.setColumnCount(n)
+        heads = ["弯", "半径", "分级", "方向", "长度"]
+        if with_speed:
+            heads += ["入弯", "最低", "出弯"]
+        self.corner_table.setHeaderLabels(heads)
+        ch = self.corner_table.header()
+        for c in range(n):
+            ch.setSectionResizeMode(c, QHeaderView.Fixed)
+        # 列宽要**卡住右栏的实际可用宽度**（2026-12-08 实测）
+        # ------------------------------------------------
+        # 右栏约 42% × 1800 窗口 ≈ 560 px，减掉卡片内边距与竖向滚动条
+        # 后大约 480 px 可用。8 列若按"内容自然宽度"排（42+64+56+34+56
+        # +50+50+50 = 402）看着够，但字体是等宽 8pt + 表格自带内边距，
+        # 实测 402 px 时最后一列「出弯」的数值会被右边缘裁掉
+        # （截图确认：T2 的 248、T3 的 226 只露一半）。
+        #
+        # 所以把 8 列压到合计 **376 px**，并把多余空间留给最右侧空白：
+        # 数值列 46 px 足够放下 "313" 这种三位数（等宽 8pt 约 32 px）。
+        if with_speed:
+            widths = [38, 54, 48, 30, 48, 46, 46, 46]   # 合计 356
+        else:
+            widths = [42, 64, 56, 34, 56]               # 合计 252
+        for c, w in enumerate(widths):
+            self.corner_table.setColumnWidth(c, w)
+        # ⚠ **不能开 stretchLastSection**（2026-12-08 实测截图）：
+        # 右栏比 8 列合计宽，开了之后最后一列（出弯）会吃掉全部剩余
+        # 空间，被推到面板最右边，中间空出一大块 ——
+        # 入弯/最低 贴着左边、出弯孤零零挂在右边，根本读不成一行。
+        # 关掉后各列按固定宽度从左往右紧排，多余空间留在最右侧空白处。
+        ch.setStretchLastSection(False)
+
+    def _on_corner_speed_toggled(self, on: bool) -> None:
+        """「弯速」开关：切列集合后重填表格。"""
+        if self.corner_table is None:
+            return
+        self._set_corner_columns(bool(on))
+        self._fill_corner_table()
+
+    def _on_corner_shade_toggled(self, on: bool) -> None:
+        """「底纹」开关：让主曲线重画（底纹在 draw 里画）。"""
+        try:
+            self.plots.set_corner_shade(bool(on))
+        except Exception:
+            pass
+
+    def _corner_base_lap(self):
+        """
+        弯速统计的基准圈：单独显示的圈 → 本次最快圈 → 第一个有效圈。
+
+        与 `PlotPanel._update_sectors` 挑圈的顺序一致 —— 曲线上打底纹的
+        是这一圈，弯道表里的速度也必须是同一圈，否则两边对不上。
+        """
+        laps = self._selected_laps() or self._group_laps()
+        if not laps:
+            return None
+        solo = getattr(self.plots, "_solo", None)
+        if solo in laps:
+            return solo
+        best = getattr(self.plots, "_best", None)
+        if best in laps:
+            return best
+        valid = [l for l in laps if l.valid and l.lap_time_s > 5]
+        if valid:
+            return min(valid, key=lambda l: l.lap_time_s)
+        return laps[0]
+
+    def _corner_lap_pool(self) -> list:
+        """
+        弯速跨圈对比用的圈池：当前会话/分组里的**有效圈**。
+
+        残段和出场圈的速度数据本身没问题，但拿来比较没有意义
+        （出场圈慢 10 秒，最低速低 30 km/h 是常态），
+        而且会把"这个弯掉得最多"的结论带偏。所以只取有效圈。
+        """
+        pool = self._group_laps()
+        if not pool:
+            pool = self._selected_laps()
+        return [l for l in pool if l.valid and l.lap_time_s > 5]
 
     def _on_tab_changed(self, i: int) -> None:
         """切换页签 → 显示对应页面。"""
@@ -1957,6 +2274,11 @@ class App(QMainWindow):
         # 本会话有没有刷新历史记录（用于顶部提示）
         self._session_new_record = False
 
+        # S1/S2/S3 改成色块后不再写文字（2026-12-07）：
+        # 文字留着会被 SectorBlockDelegate 覆盖一半、又占宽度，
+        # 所以单元格文本留空，颜色通过委托单独设置。
+        self._sec_delegate.clear_colors()
+
         for i, lap in enumerate(laps):
             sec = all_sec[i]
             pit_lap = lap.is_pit_lap
@@ -1977,11 +2299,8 @@ class App(QMainWindow):
             if pit_lap:
                 state = "维修区"
 
-            cells = [f"{lap.index}圈", fmt_laptime(lap.lap_time_s)]
-            for k in range(3):
-                v = sec[k] if k < len(sec) else 0.0
-                cells.append(fmt_sector(v) if v > 0 else "–")
-            cells.append(state)
+            cells = [f"{lap.index}圈", fmt_laptime(lap.lap_time_s),
+                     "", "", "", state]
             # 跨文件时多一列"来源"，否则不同文件的同名圈号分不清
             if cross:
                 cells.append(self._lap_tags.get(id(lap), ""))
@@ -2012,14 +2331,17 @@ class App(QMainWindow):
                 it.setForeground(0, QColor(C["text"]))
                 it.setForeground(5, QColor(C["text_dim"]))
 
-            # ---- 分段列配色：历史紫 > 本次绿 > 其他黄 ----
+            # ---- 分段：改成色块（2026-12-07）----
+            # 颜色口径与曲线底部 sector 条一致：紫=刷新历史 / 绿=本次最快 /
+            # 黄=未刷新 / 青=维修区。没有数据的段不设颜色，
+            # 委托会画一个灰色空框表示"该段没跑完"。
             for k in range(3):
                 v = sec[k] if k < len(sec) else 0.0
                 if v <= 0:
-                    it.setForeground(2 + k, QColor(C["text_dim"]))
                     continue
-                it.setForeground(2 + k, self._grade_color(
-                    v, hist_sec[k], seg_sess[k], pit_lap, valid=lap.valid))
+                col = self._grade_color(v, hist_sec[k], seg_sess[k],
+                                        pit_lap, valid=lap.valid)
+                self._sec_delegate.set_color(i, 2 + k, col)
 
             self.tree.addTopLevelItem(it)
 
@@ -2051,6 +2373,298 @@ class App(QMainWindow):
                 out.append(lap)
         return out
 
+    def _draw_track_panels(self, laps: list[Lap]) -> None:
+        """
+        刷新赛道图 + 弯道表（2026-12-08 改：只有一个赛道面板了）。
+
+        「赛道俯视」页签已删除，赛道图只在主曲线页右栏。
+        弯道表跟随同一个 Session 刷新。
+        """
+        try:
+            self.track_side.draw(self._sess, laps)
+        except Exception:
+            pass
+        # 右栏窄，色标隐藏（draw 里会 setVisible(True)，每帧都要压回去）
+        try:
+            self.track_side.cbar.setVisible(False)
+        except Exception:
+            pass
+        self._fill_corner_table()
+
+    def _fill_corner_table(self) -> None:
+        """
+        填充弯道表（2026-12-08 新增，同日加「弯速」三列）。
+
+        数据源 `corners_for_session(sess)`；**找不到 AI 线时返回 []**
+        （60 个赛道里 59 个有，`drift` 没有），此时表里显示一行提示，
+        不能报错也不能留空表让人以为坏了。
+
+        默认开启弯内拆分；缓弯补充仍按赛道级开关（默认关，见 6.67）。
+
+        弯速（入弯/最低/出弯）来自 `corner_speeds(cs, lap)`，
+        基准圈由 `_corner_base_lap()` 挑 —— 与曲线底纹用的是同一圈。
+        **拿不到速度时显示「—」而不是 0**：0 km/h 会被读成"这弯停住了"，
+        而实际原因是这份数据是 parsed 格式缺 kmh 或该弯没有采样帧。
+        """
+        if self.corner_table is None:
+            return
+        self.corner_table.clear()
+        self.lbl_corner_speed.setText("")
+        with_speed = bool(self.chk_corner_speed.isChecked()) \
+            if getattr(self, "chk_corner_speed", None) is not None else False
+        if not self._sess:
+            self.lbl_corner_hint.setText("（无数据）")
+            return
+        try:
+            from core.corners import corner_speeds, corners_for_session
+            # 复用 `_sync_plot_corners()` 的缓存（同一 Session 不重算）
+            cached = getattr(self, "_plot_corners_cache", None)
+            if cached is not None and cached[0] is self._sess:
+                cs = cached[1]
+            else:
+                cs = corners_for_session(self._sess)
+                self._plot_corners_cache = (self._sess, cs)
+        except Exception as e:                       # noqa: BLE001
+            self.lbl_corner_hint.setText(f"弯道识别失败：{type(e).__name__}")
+            return
+        if not cs:
+            it = QTreeWidgetItem(["—", "—", "无 AI 线", "—", "—"])
+            self.corner_table.addTopLevelItem(it)
+            self.lbl_corner_hint.setText("该赛道没有 ai/fast_lane.ai")
+            return
+
+        # 把弯道交给曲线面板打底纹（HANDOVER 第 8 节 ②）。
+        # 正常路径已经在 `_draw_all` 里注入过，这里兜一次 ——
+        # 单独调 `_fill_corner_table()` 时（如切「弯速」开关）也要有。
+        try:
+            self.plots.set_corners(cs)
+        except Exception:
+            pass
+
+        # 弯速：基准圈的速度
+        sp: dict[int, object] = {}
+        base_lap = self._corner_base_lap() if with_speed else None
+        if base_lap is not None:
+            try:
+                for s in corner_speeds(cs, base_lap):
+                    sp[s.index] = s
+            except Exception:
+                sp = {}
+
+        gc_names = {"hairpin": "发夹", "slow": "慢速",
+                    "medium": "中速", "fast": "高速", "sweeper": "缓弯"}
+        gc_colors = {"hairpin": "col_slow", "slow": "col_slow",
+                     "medium": "col_slow", "fast": "col_sess",
+                     "sweeper": "col_pit"}
+        for c in cs:
+            cols = [
+                f"T{c.index}",
+                f"{c.radius_min:.0f} m",
+                gc_names.get(c.grade, c.grade),
+                c.direction,
+                f"{c.length:.0f} m",
+            ]
+            if with_speed:
+                s = sp.get(c.index)
+                if s is not None and s.valid:
+                    cols += [f"{s.speed_in:.0f}", f"{s.speed_min:.0f}",
+                             f"{s.speed_out:.0f}"]
+                else:
+                    cols += ["—", "—", "—"]
+            it = QTreeWidgetItem(cols)
+            it.setData(0, Qt.UserRole, c)        # 存 Corner 对象
+            it.setTextAlignment(0, Qt.AlignCenter)
+            for k in (1, 4):
+                it.setTextAlignment(k, Qt.AlignRight | Qt.AlignVCenter)
+            for k in (2, 3):
+                it.setTextAlignment(k, Qt.AlignCenter)
+            if with_speed:
+                for k in (5, 6, 7):
+                    it.setTextAlignment(k, Qt.AlignRight | Qt.AlignVCenter)
+                # 最低速用"本次最快"色：它是这个弯的速度瓶颈，
+                # 一眼扫下去能看出哪些弯最吃速度
+                s = sp.get(c.index)
+                if s is not None and s.valid:
+                    it.setForeground(6, QColor(C["col_sess"]))
+            it.setForeground(2, QColor(C[gc_colors.get(c.grade, "text_dim")]))
+            it.setForeground(0, QColor(C["accent"]))
+            self.corner_table.addTopLevelItem(it)
+
+        n_ok = sum(1 for s in sp.values() if getattr(s, "valid", False))
+        if with_speed and base_lap is not None:
+            if n_ok:
+                self.lbl_corner_hint.setText(
+                    f"{len(cs)} 个弯　·　速度取自 "
+                    f"{self._lap_label(base_lap)}"
+                    f"（{fmt_laptime(base_lap.lap_time_s)}）"
+                    f"　·　点行定位")
+            else:
+                self.lbl_corner_hint.setText(
+                    f"{len(cs)} 个弯　·　该圈无速度数据（点行仍可定位）")
+        else:
+            self.lbl_corner_hint.setText(
+                f"{len(cs)} 个弯　·　点行 → 地图缩放到该弯")
+
+    def _show_corner_speed_compare(self, corner) -> None:
+        """
+        点某行时，在弯道表下方显示该弯**各圈**的最低速对比（③ 跨圈对比）。
+
+        为什么单独显示而不并进表格
+        ------------------------
+        表格是"每个弯一行"，跨圈是"每个弯 × N 圈"，塞进去要加 N 组列，
+        右栏根本放不下。做成"点某行看该弯的多圈详情"和圈详情同一思路。
+
+        显示口径
+        --------
+        - 只统计**有效圈**（见 `_corner_lap_pool`）
+        - 列出最快/最慢/平均，以及极差 —— 极差大说明这个弯的通过
+          不稳定，是最值得练的地方
+        - 少于 2 个有效圈时只报单圈值，不编造"对比"
+        """
+        lbl = getattr(self, "lbl_corner_speed", None)
+        if lbl is None:
+            return
+        laps = self._corner_lap_pool()
+        if not laps:
+            lbl.setText("")
+            return
+        try:
+            from core.corners import corner_speeds
+        except Exception:
+            return
+        vals: list[tuple[object, float]] = []
+        for lap in laps:
+            try:
+                for s in corner_speeds([corner], lap):
+                    if s.valid:
+                        vals.append((lap, s.speed_min))
+            except Exception:
+                continue
+        if not vals:
+            lbl.setText(f"T{corner.index}：各圈均无速度数据")
+            return
+        if len(vals) == 1:
+            lap, v = vals[0]
+            lbl.setText(f"T{corner.index}　最低速 {v:.0f} km/h"
+                        f"（{self._lap_label(lap)}，仅 1 个有效圈）")
+            return
+        lo_lap, lo = min(vals, key=lambda kv: kv[1])
+        hi_lap, hi = max(vals, key=lambda kv: kv[1])
+        avg = sum(v for _, v in vals) / len(vals)
+        lbl.setText(
+            f"T{corner.index} 最低速 {len(vals)} 圈："
+            f"最快 {hi:.0f}（{self._lap_label(hi_lap)}）"
+            f"　最慢 {lo:.0f}（{self._lap_label(lo_lap)}）"
+            f"　均 {avg:.0f}　极差 {hi - lo:.0f} km/h")
+
+    def _on_corner_clicked(self, item: QTreeWidgetItem, _col: int) -> None:
+        """
+        点弯道表某行 → **曲线 + 赛道图都缩放到那个弯**（2026-12-08）。
+
+        原来只让赛道图定位，曲线上还得自己滚轮找位置 —— 用户要求
+        两边一起跟随，这样"弯道表里这行 → 曲线上的刹车点/最低速"
+        能直接对上，不用手动对位。
+
+        再点同一行 → 两边一起还原（与"点图放大再点还原"同一手感）。
+        """
+        c = item.data(0, Qt.UserRole)
+        if c is None:
+            return
+        self._show_corner_speed_compare(c)
+        # 再点同一行 → 还原（先判断，避免"先缩放再还原"的闪烁）
+        if getattr(self, "_last_corner", None) is c:
+            self._last_corner = None
+            self.corner_table.clearSelection()
+            try:
+                self.track_side.reset_view()
+            except Exception:
+                pass
+            try:
+                self.plots.reset_zoom()
+            except Exception:
+                pass
+            self.lbl_corner_hint.setText(
+                f"{self.corner_table.topLevelItemCount()} 个弯　·　"
+                f"点行 → 曲线与地图同时缩放到该弯")
+            return
+
+        # ① 曲线缩放（时间轴/进度轴都支持，见 x_span_for_ncp）
+        ok_plot = False
+        try:
+            ok_plot = bool(self.plots.zoom_to_corner(
+                c, f"T{c.index} · {c.grade_name} · R{c.radius_min:.0f}m"))
+        except Exception:
+            ok_plot = False
+        # ② 赛道图定位
+        ok_track = False
+        try:
+            self.track_side.focus_corner(c.ncp_start, c.ncp_end)
+            ok_track = True
+        except Exception as e:                       # noqa: BLE001
+            self.lbl_corner_hint.setText(f"地图定位失败：{type(e).__name__}")
+        self._last_corner = c
+
+        parts = [f"已定位 T{c.index}", f"R{c.radius_min:.0f} m",
+                 f"{c.length:.0f} m"]
+        if ok_plot and ok_track:
+            parts.append("曲线 + 地图已缩放（再点一次还原）")
+        elif ok_track:
+            parts.append("仅地图缩放（该弯在曲线上没有帧数据）")
+        elif ok_plot:
+            parts.append("仅曲线缩放（地图无可用轨迹）")
+        else:
+            parts.append("无法定位（缺数据）")
+        self.lbl_corner_hint.setText("　".join(parts))
+
+    def _on_plot_zoom_to_ncp(self, ncp_lo, ncp_hi, label: str = "") -> None:
+        """
+        曲线面板请求"把赛道图也定位到这段 ncp"（mini sector 点击触发）。
+
+        回调来自 `PlotPanel.on_zoom_to_ncp`：
+          - ncp_lo/ncp_hi 为 None → 还原（点空白/再点同一段）
+          - 否则缩放到该区间
+        """
+        try:
+            if ncp_lo is None or ncp_hi is None:
+                self.track_side.reset_view()
+                return
+            self.track_side.focus_corner(float(ncp_lo), float(ncp_hi))
+        except Exception:
+            pass
+
+    def _toggle_track_fullscreen(self) -> None:
+        """
+        赛道图全屏 ⇄ 还原（2026-12-08，点赛道图触发）。
+
+        做法：**只调 QSplitter 的尺寸**，不重建控件 ——
+        重建会丢掉 pyqtgraph 的视图状态（当前缩放位置），
+        而且 `PlotPanel` 重画要几十毫秒。
+
+        ⚠ 全屏后必须给出**明确的退出入口**（2026-12-08 用户反馈）：
+        原来只能靠再点一次赛道图，但全屏时图占满整个页面，
+        用户不知道能点哪里，实际体验是"退不出去，只能拖分隔条"。
+        现在同时：
+          ① 在弯道表上方显示一个「退出全屏」按钮（全屏时才可见）
+          ② 赛道图标题里写明"点图退出全屏"
+          ③ 再点赛道图仍然有效（保留原交互）
+        """
+        sp = getattr(self, "_plots_page", None)
+        if sp is None:
+            return
+        self._track_full = not getattr(self, "_track_full", False)
+        if self._track_full:
+            sp.setSizes([0, 1000])
+            self.lbl_corner_hint.setText(
+                "全屏中　·　点「退出全屏」按钮或再点赛道图还原")
+        else:
+            sp.setSizes([580, 420])
+            self.lbl_corner_hint.setText(
+                "点赛道图 → 全屏　·　点弯道行 → 定位")
+        # 退出全屏按钮只在全屏时可见
+        btn = getattr(self, "btn_exit_full", None)
+        if btn is not None:
+            btn.setVisible(self._track_full)
+
     def _on_select(self) -> None:
         if self._quiet or not self._sess:
             return
@@ -2059,8 +2673,9 @@ class App(QMainWindow):
             self.plots.draw(self._sess, [])
             self.tyres.draw(self._sess, [])
             self.gg.draw(self._sess, [])
-            self.track.draw(self._sess, [])
+            self._draw_track_panels([])
             self.delta.draw(self._sess, [])
+            self.attitude.draw(self._sess, [])
             self.lbl_detail.setText("（未选中）")
             return
 
@@ -2087,11 +2702,53 @@ class App(QMainWindow):
             self.plots.set_cross_valid_laps([])
         # 把历史记录注入主曲线，供底部 sector 条算秒差
         self.plots._records = self._records
+        # ⚠ 弯道必须在 plots.draw **之前**注入（2026-12-08）
+        # ------------------------------------------------------
+        # 曲线面板的 `draw()` 里会调 `_apply_corner_shade()` 打底纹。
+        # 原来只由 `_fill_corner_table()`（在 _draw_track_panels 里，
+        # 排在 plots.draw 之后）注入，结果每次切圈/切文件都慢一帧：
+        # 底纹画的还是上一份弯道数据，要等下一次重绘才对上。
+        # 这里提前取一次并交给曲线面板，`_fill_corner_table` 复用同一份。
+        self._sync_plot_corners()
         self.plots.draw(self._sess, laps, best)
         self.tyres.draw(self._sess, laps)
         self.gg.draw(self._sess, laps)
-        self.track.draw(self._sess, laps)
+        self._draw_track_panels(laps)
         self.delta.draw(self._sess, laps)
+        self.attitude.draw(self._sess, laps)
+
+    def _sync_plot_corners(self) -> list:
+        """
+        把当前赛道的弯道交给曲线面板（底纹用），并返回这份列表。
+
+        缓存按 Session 对象身份，和 TrackPanel 的 `_corners_cache` 同一思路：
+        `corners_for_session` 一次 3~100 ms，切圈/切主题都会重绘，
+        不能每次都重算。
+
+        **没有 AI 线的赛道返回 []**（60 个赛道里 59 个有），
+        此时底纹不画、弯道表显示提示，都不报错。
+        """
+        if not self._sess:
+            try:
+                self.plots.set_corners([])
+            except Exception:
+                pass
+            return []
+        cached = getattr(self, "_plot_corners_cache", None)
+        if cached is not None and cached[0] is self._sess:
+            cs = cached[1]
+        else:
+            try:
+                from core.corners import corners_for_session
+                cs = corners_for_session(self._sess)
+            except Exception:
+                cs = []
+            self._plot_corners_cache = (self._sess, cs)
+        try:
+            self.plots.set_corners(cs)
+        except Exception:
+            pass
+        return cs
 
     # ---- 表头点击 ------------------------------------------------------
     def _on_header_clicked(self, col: int) -> None:

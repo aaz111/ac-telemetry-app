@@ -66,6 +66,8 @@ shot_*.png
 # ---------- 本地开发文件（不发布）----------
 # 交接文档：内部维护用，含大量实测数据与个人成绩
 HANDOVER.md
+# 弯道标定的开发测试记录：同样含实测数据与结论推导，只留本地
+CORNER_CALIBRATION_TESTLOG.md
 
 # 自检 / 验证脚本：本地开发用，依赖个人 data/
 check_*.py
@@ -74,3 +76,12 @@ verify_*.py
 smoke_test.py
 node_modules/
 node_modules.orig/
+
+# ---------- 弯道标定的出图脚本（不发布）----------
+# 这些脚本只用来生成 exports/corners/ 下的标定图，运行需要完整 AC 赛道
+# 目录与个人遥测数据，对使用者没有意义。**发布版不含**（见 HANDOVER 第 1 节）。
+# 注意 `core/corners.py` 是**模块本体**，不在忽略范围 —— 只忽略项目根出图脚本。
+/make_corner_*.py
+/make_f1_corners.py
+/make_inner_split_compare.py
+/make_judgement_limit_fig.py

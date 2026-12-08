@@ -22,6 +22,8 @@ TYRE_FIELDS = [
     ("tyresTempO", "tyreTempO"),
     ("tyresWear", "tyreWear"),
     ("brakeTemp", "brakeTemp"),
+    # 四轮滑移率（2026-12-08 新增）：0=纯滚动，1=完全打滑
+    ("wheelSlip", "wheelSlip"),
 ]
 
 # 标量字段 → 列名
@@ -53,6 +55,11 @@ SCALAR_FIELDS = [
     ("accGy", "accGy"),
     ("accGz", "accGz"),
     ("accel", "accel"),
+    # 车身姿态（2026-12-08 新增）。⚠ 单位是**弧度**（AC 原始值），
+    # 不在这里转成度 —— CSV 是原始数据出口，换算交给消费方。
+    ("pitch", "pitch_rad"),
+    ("roll", "roll_rad"),
+    ("heading", "heading_rad"),
 ]
 
 

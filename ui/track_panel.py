@@ -77,6 +77,41 @@ class TrackPanel(QWidget):
         self.chk_ai.toggled.connect(self._on_mode)
         bar.addWidget(self.chk_ai)
 
+        # 弯道标定叠加开关（2026-12-08）。默认开 —— 用户要求"地图上加上
+        # 弯道标定结果"。给开关是因为弯区间用 6px 加粗描边，会盖住底图边线，
+        # 想细看赛道形状时可以关掉。
+        self.chk_corners = QCheckBox("弯道")
+        self.chk_corners.setObjectName("Dim")
+        self.chk_corners.setStyleSheet("")
+        self.chk_corners.setChecked(True)
+        self.chk_corners.setToolTip(
+            "在赛道图上按分级着色标出识别到的弯区间，弯心标 T 号。\n"
+            "红=发夹 橙=慢速 黄=中速 绿=高速 浅蓝=缓弯\n"
+            "弯道数据来自 AI 中心线曲率，不需要跑过这条赛道。")
+        self.chk_corners.toggled.connect(self._on_mode)
+        bar.addWidget(self.chk_corners)
+
+        # 弯道标定：是否补「大半径缓弯」（第二阶段，**赛道级开关，默认关**）
+        #
+        # 为什么做成勾选框而不是默认开
+        # --------------------------
+        # 第二阶段的几何判据无法区分"真正的高速缓弯"和"大半径直道微弯"：
+        # 纽北 T5（用户确认是弯）R=340 m/长433 m/转角35.4°，
+        # 勒芒 T1（**用户确认是直道**）R=309 m/长571 m/转角25.3° ——
+        # 数值区间完全重叠。所以要不要把某条赛道的大半径弧算作弯，
+        # 是领域判断，交给用户按赛道决定（见 core/corners.py 的说明）。
+        # 当前赛道勾上就存进 records/ui_state.json 的 corners_sweepers 列表。
+        self.chk_sweepers = QCheckBox("补缓弯")
+        self.chk_sweepers.setObjectName("Dim")
+        self.chk_sweepers.setStyleSheet("")
+        self.chk_sweepers.setToolTip(
+            "补上「大半径（>300 m）但总转角显著」的缓弯。\n"
+            "适合纽北这类高速弯多的赛道。\n"
+            "注意：勒芒等赛道的长直道缓弧也会被算成弯 —— 所以按赛道手动开启。\n"
+            "勾选状态按赛道记住。")
+        self.chk_sweepers.toggled.connect(self._on_sweepers_toggled)
+        bar.addWidget(self.chk_sweepers)
+
         self.lbl_legend = QLabel("")
         self.lbl_legend.setTextFormat(Qt.RichText)
         self.lbl_legend.setObjectName("Legend")
@@ -101,9 +136,14 @@ class TrackPanel(QWidget):
         self._empty = None
         self._sess: Session | None = None
         self._laps: list[Lap] = []
+        # 点击赛道图 → 全屏（2026-12-08）。与主曲线"点图放大"同一套手感：
+        # 点一次占满整页，再点一次还原。通过回调交给主窗口做，
+        # 因为这个面板自己不知道"整页"是哪个容器。
+        self.on_fullscreen_toggle = None    # callable() 或 None
         self._tmap = None            # TrackMap，有地图时用它当底图
         self._map_img = None         # 深色化的底图 QImage
         self._use_map = True         # 是否启用地图底图
+        self._corners_cache = None   # (Session, list[Corner]) 弯道识别缓存
         self._ai = None              # AILine，高精度矢量中心线
         self.draw(None, [])
 
@@ -132,16 +172,83 @@ class TrackPanel(QWidget):
         if self._sess is not None:
             self.draw(self._sess, self._laps)
 
+    # -------------------------------------------------- 缓弯开关（赛道级）
+    def _sweeper_key(self) -> str:
+        """当前会话的赛道键 `track:layout`；无会话时返回空串。"""
+        from core.corners import sweeper_key
+        st = getattr(self._sess, "static", None) if self._sess else None
+        if st is None:
+            return ""
+        return sweeper_key(st.track, st.trackConfiguration)
+
+    def sync_sweeper_check(self) -> None:
+        """
+        把「补缓弯」勾选框同步成**当前赛道**的已保存偏好。
+
+        必须在每次 draw 之前调 —— 切赛道时勾选状态要跟着换，
+        否则会把 A 赛道的偏好套到 B 赛道上。
+        """
+        from core.corners import sweepers_enabled_for
+        st = getattr(self._sess, "static", None) if self._sess else None
+        on = bool(st) and sweepers_enabled_for(st.track, st.trackConfiguration)
+        # 只在状态真的变化时写回，避免 setChecked 触发 toggled → 无限循环
+        if self.chk_sweepers.isChecked() != on:
+            self.chk_sweepers.blockSignals(True)
+            self.chk_sweepers.setChecked(on)
+            self.chk_sweepers.blockSignals(False)
+        self.chk_sweepers.setEnabled(bool(st))
+
+    def _on_sweepers_toggled(self, checked: bool) -> None:
+        """勾选/取消 → 写入该赛道的偏好，然后重绘。"""
+        from core.corners import UI_KEY_SWEEPERS
+        from core.records import load_ui_state, update_ui_state
+        key = self._sweeper_key()
+        if not key:
+            return
+        cur = load_ui_state().get(UI_KEY_SWEEPERS) or []
+        cur = [x for x in cur if isinstance(x, str) and x.strip().lower() != key]
+        if checked:
+            cur.append(key)
+        update_ui_state({UI_KEY_SWEEPERS: cur})
+        if self._sess is not None:
+            self.draw(self._sess, self._laps)
+
     # ------------------------------------------------------------ 坐标轴
     def _build_axes(self) -> None:
         self.glw.clear()
         self._pi = self.glw.addPlot(row=0, col=0)
         _style_plot(self._pi, show_x_label=True, xlabel="X (m)")
         _set_left_label(self._pi, "Z (m)")
+        # 点击 → 全屏切换（每次重建坐标轴都要重连，clear() 会断掉）
+        #
+        # ⚠ 不要 `disconnect(self._on_click)`：`glw.clear()` 之后场景
+        # 已经换新，旧连接不存在，PySide 会打 RuntimeWarning
+        # "Failed to disconnect ... from signal"。直接连就行 ——
+        # 每次 `_build_axes` 用的是**新的 scene 对象**，不会重复连接。
+        self.glw.scene().sigMouseClicked.connect(self._on_click)
+
+    def _on_click(self, ev) -> None:
+        """
+        点击赛道图 → 通知主窗口切换全屏。
+
+        ⚠ `ev.double` 是**方法**不是属性（pyqtgraph 0.14），
+        直接 `getattr(ev, "double", False)` 拿到的是绑定方法、永远为真，
+        会把所有点击当双击丢掉 —— 见 HANDOVER 6.31①。
+        """
+        d = getattr(ev, "double", False)
+        try:
+            if (d() if callable(d) else d):
+                return
+        except Exception:
+            return
+        cb = self.on_fullscreen_toggle
+        if callable(cb):
+            cb()
 
     def draw(self, sess: Session | None, laps: list[Lap]) -> None:
         self._sess = sess
         self._laps = laps
+        self.sync_sweeper_check()
         self._build_axes()
         if not sess or not laps:
             _empty_hint(self)
@@ -165,6 +272,10 @@ class TrackPanel(QWidget):
             self._draw_overlay(laps)
         else:
             self._draw_diff(laps)
+
+        # 弯道标定叠加（2026-12-08）：画在最上层，一眼看出每个弯的分级。
+        # 放在最后画 —— 它要比轨迹更显眼，否则会被散点盖住。
+        self._draw_corners()
 
     def _load_map(self, sess: Session) -> None:
         """加载并缓存当前赛道的地图底图（多候选时按 AI 线/轨迹择优）。"""
@@ -220,6 +331,96 @@ class TrackPanel(QWidget):
         x, z = ai.points[:, 0], ai.points[:, 2]
         u, v, _ = self._to_plot(x, z)
         self._pi.plot(u, v, pen=_pen("#8fa4c0", 1.2, 0.55, Qt.DashLine), z=2)
+
+    # ------------------------------------------------------- 弯道标定叠加
+    # 弯道分级配色。与 `make_corner_*.py` 出图脚本一致（红/橙/黄/绿/浅蓝），
+    # 刻意避开成绩四色（紫/绿/黄/青）—— 那套已经在圈次表和 sector 条上用着，
+    # 同一屏两套语义冲突会看不出谁是谁。
+    CORNER_COLORS = {
+        "hairpin": "#ff3b30",     # 红
+        "slow": "#ff9500",        # 橙
+        "medium": "#ffcc00",      # 黄
+        "fast": "#34c759",        # 绿
+        "sweeper": "#5ac8fa",     # 浅蓝
+    }
+
+    def _draw_corners(self) -> None:
+        """
+        把弯道标定结果叠在赛道图上（2026-12-08 用户要求）。
+
+        画法：沿 AI 中心线把每个弯的区间用**分级色加粗描一遍**，
+        弯心标 T 号。这样一眼能看出"这个弯多急、在哪"。
+
+        ⚠ 为什么按 AI 线画而不是按遥测轨迹
+        ----------------------------------
+        弯是 `core/corners` 用 AI 线算出来的，区间以 AI 线点下标给出
+        （`i_start/i_end`）。用 AI 线画天然对齐，不需要 ncp 反查。
+        遥测轨迹只在有数据时才有，而 AI 线只要 AC 装了就有 ——
+        没跑过这条赛道也能看到弯道分布。
+
+        ⚠ 坐标必须走 `_to_plot()`
+        -------------------------
+        有地图底图时绘图坐标系是**像素**，直接画世界坐标会整体偏移
+        （`focus_corner` 就踩过这个，见那里的注释）。
+        """
+        sess = self._sess
+        if sess is None or self._pi is None:
+            return
+        if not self.chk_corners.isChecked():
+            return
+        # 缓存：`corners_for_session` 一次要 3~100 ms（长赛道更久），
+        # 而 draw 在切圈/切模式/切主题时都会跑。按 Session 对象身份缓存。
+        cached = getattr(self, "_corners_cache", None)
+        if cached is not None and cached[0] is sess:
+            cs = cached[1]
+        else:
+            try:
+                from core.corners import corners_for_session
+                cs = corners_for_session(sess)
+            except Exception:
+                cs = []
+            self._corners_cache = (sess, cs)
+        if not cs:
+            return
+        try:
+            from core.ai_line import ai_line_for_session
+            ai = ai_line_for_session(sess)
+        except Exception:
+            ai = None
+        if ai is None or ai.n < 2:
+            return
+
+        pts = ai.points
+        # 标签避让：相邻弯的弯心可能很近（银石 T4/T5 只隔 20 m），
+        # 直接按弯心放会叠在一起看不清。
+        placed: list[tuple[float, float]] = []
+        for c in cs:
+            a = max(0, int(c.i_start))
+            b = min(ai.n - 1, int(c.i_end))
+            if b - a < 1:
+                continue
+            seg = pts[a:b + 1]
+            u, v, _ = self._to_plot(seg[:, 0], seg[:, 2])
+            col = self.CORNER_COLORS.get(c.grade, "#ffcc00")
+            # 加粗描边（在轨迹之上，z=15），让弯区间在底图上跳出来
+            self._pi.plot(u, v, pen=_pen(col, 6.0, 0.85), z=15)
+            # 弯心标 T 号
+            k = min(max(int(c.i_apex), 0), ai.n - 1)
+            cu, cv, _ = self._to_plot(pts[k, 0], pts[k, 2])
+            cu, cv = float(cu), float(cv)
+            # 避让：与已放置的标签太近就沿法向挪开
+            span = max(float(np.ptp(u)), float(np.ptp(v)), 1.0)
+            for _try in range(6):
+                if all(abs(cu - p[0]) > span * 0.35 or abs(cv - p[1]) > span * 0.35
+                       for p in placed):
+                    break
+                cu += span * 0.10
+                cv += span * 0.10
+            placed.append((cu, cv))
+            txt = pg.TextItem(f"T{c.index}", color=col, anchor=(0.5, 1.4))
+            txt.setPos(cu, cv)
+            txt.setZValue(22)
+            self._pi.addItem(txt)
 
     def _draw_map_bg(self) -> None:
         """把地图铺成底图，坐标系用像素，再叠加轨迹。"""
@@ -671,6 +872,67 @@ class TrackPanel(QWidget):
         txt.setPos(px, py)
         txt.setZValue(21)
         self._pi.addItem(txt)
+
+    def focus_corner(self, ncp_start: float, ncp_end: float,
+                     pad_frac: float = 0.25) -> None:
+        """
+        把视图缩放到某个弯（2026-12-08，主曲线页右栏弯道表点击用）。
+
+        为什么按 **ncp** 而不是直接给坐标
+        ------------------------------
+        弯是 `core.corners` 用 AI 线算出来的（带 ncp 区间），而这里画的
+        是遥测轨迹。两者 ncp 已实测对齐（偏移 0.0000 圈长），所以按 ncp
+        取轨迹上的点最省事，也不需要把弯的几何坐标传进来。
+
+        `pad_frac` 是左右各留多少比例的余量（默认 25%，让弯不贴边）。
+
+        ⚠ 必须用 `setRange(disableAutoRange=True)` 并且**之后不要再
+        autoRange** —— 否则后续任何 addItem 都会把范围重置
+        （HANDOVER 6.12④ / 6.30① 的同一个坑，这里再踩一次就是第三次）。
+        """
+        if self._pi is None or not self._laps:
+            return
+        # 从当前选中的圈里取 ncp 落在 [start, end] 的坐标
+        lap = self._laps[0]
+        xs, zs = [], []
+        for f in lap.frames:
+            n = float(getattr(f, "ncp", 0.0))
+            if ncp_start - 1e-9 <= n <= ncp_end + 1e-9:
+                xs.append(float(f.x))
+                zs.append(float(f.z))
+        if len(xs) < 2:
+            return
+        # ⚠ 必须转成**绘图坐标**再设范围。
+        # 踩过（2026-12-08 用户实测）：这里原来直接用 `f.x / f.z` 世界坐标，
+        # 但轨迹是用 `_to_plot()` 画出来的 —— 有地图底图时它是**像素坐标**
+        # （除以 SCALE_FACTOR、加 X_OFFSET），两者差一个量级。
+        # 结果点弯号后视图跑到 -300~-50 那种位置，图上空白一片。
+        px, pz, _ = self._to_plot(np.asarray(xs, dtype=float),
+                                  np.asarray(zs, dtype=float))
+        x0, x1 = float(px.min()), float(px.max())
+        z0, z1 = float(pz.min()), float(pz.max())
+        padx = max((x1 - x0) * pad_frac, 12.0)
+        padz = max((z1 - z0) * pad_frac, 12.0)
+        vb = self._pi.getViewBox()
+        vb.setRange(xRange=(x0 - padx, x1 + padx),
+                    yRange=(z0 - padz, z1 + padz),
+                    padding=0, disableAutoRange=True)
+        vb.enableAutoRange(enable=False)
+
+    def reset_view(self) -> None:
+        """恢复整圈视图（弯道表取消选中时用）。"""
+        if self._pi is None:
+            return
+        vb = self._pi.getViewBox()
+        vb.enableAutoRange(enable=False)
+        if self._tmap is not None:
+            # 有地图底图：范围由 _draw_map_bg 定过，重画一次最稳
+            self._draw_map_bg()
+            self._finish("赛道俯视", lock=True)
+        else:
+            vb.setAspectLocked(True)
+            vb.enableAutoRange(enable=True)
+            vb.autoRange()
 
     def _finish(self, title: str, lock: bool = False) -> None:
         self._pi.setTitle(title, color=C["text_dim"], size="9pt")

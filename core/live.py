@@ -250,6 +250,14 @@ class LiveSession:
                 tyresTempI=p.tyreTempI, tyresTempM=p.tyreTempM,
                 tyresTempO=p.tyreTempO, tyresWear=p.tyreWear,
                 brakeTemp=p.brakeTemp,
+                # 车身姿态 + 四轮滑移率（2026-12-08 新增）
+                #
+                # ⚠ 实时采集存的是 parsed 格式（只留解析值，不留原始字节），
+                # 所以这些字段**必须在这里取出来**，事后补不了 ——
+                # 之前没取，导致所有实时存档都无法做姿态分析（见 HANDOVER 5）。
+                # 单位：pitch/roll/heading 是**弧度**，wheelSlip 是 0~1 比值。
+                pitch=p.pitch, roll=p.roll, heading=p.heading,
+                wheelSlip=p.wheelSlip,
                 # 分段（原来实时采集漏了这两个字段，所有实时存档 sector 全是 0，
                 # 回放只能按 ncp 边界估算 —— 见 HANDOVER 6.16）
                 sector=g.currentSectorIndex, lastSectorMs=g.lastSectorTime,
@@ -646,6 +654,17 @@ def _frames_to_parsed(frames: list[Frame]) -> dict:
         "tyresTempO": [list(f.tyresTempO) for f in frames],
         "tyresWear": [list(f.tyresWear) for f in frames],
         "brakeTemp": [list(f.brakeTemp) for f in frames],
+        # 车身姿态 + 四轮滑移率（2026-12-08 新增）
+        #
+        # ⚠ **写盘的键名是回放读取的依据**：`_load_from_parsed` 靠
+        # "`pitch` 键在不在"判断这份数据有没有姿态（而不是靠值是否为 0，
+        # 因为水平直道上 pitch 本来就是 0）。所以这里的键名不能改，
+        # 也不能为了省体积在没数据时省略 —— 省略就等于"老存档"，
+        # 界面会正确地显示"无姿态数据"。
+        "pitch": [round(f.pitch, 5) for f in frames],
+        "roll": [round(f.roll, 5) for f in frames],
+        "heading": [round(f.heading, 5) for f in frames],
+        "wheelSlip": [list(f.wheelSlip) for f in frames],
     }
 
 
