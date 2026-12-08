@@ -32,6 +32,15 @@ DIST = ROOT / "dist"
 BUILD = ROOT / "build"
 NAME = "AC遥测分析"
 
+# 发布 zip 的文件名用 **ASCII**（2026-12-08 踩到）
+# ----------------------------------------------
+# 中文名 `AC遥测分析-v2.9.21-win64.zip` 在 GitHub 的 uploads API 上会被
+# 截成 `AC.-v2.9.21-win64.zip`（"遥测分析" 整段丢失）—— URL 参数里的
+# 非 ASCII 无论怎么百分号编码，GitHub 都还原不回来（实测两次都失败）。
+# 而历史上 v2.1.0 的资产名正是 `AC-Telemetry-v2.1.0-win64.zip`，
+# 说明沿用这个 ASCII 命名才是对的。exe 本身仍用中文名（用户可见）。
+ZIP_NAME = "AC-Telemetry"
+
 
 def fmt_size(n: int) -> str:
     for unit in ("B", "KB", "MB", "GB"):
@@ -238,7 +247,7 @@ def main() -> int:
     # 20:45 手动 Compress-Archive 把 10 个个人数据文件一起打进了发布包。
     if release:
         ver = _read_version()
-        zip_path = DIST / f"{NAME}-v{ver}-win64.zip"
+        zip_path = DIST / f"{ZIP_NAME}-v{ver}-win64.zip"
         if zip_path.exists():
             zip_path.unlink()
         print(f"\n压缩发布包 -> {zip_path.name}")
