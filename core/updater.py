@@ -420,6 +420,17 @@ def build_apply_script(setup_path: Path, exe_path: Path, pid: int | None = None,
     )
 
 
+def spawn_flags() -> int:
+    """启动更新脚本（PowerShell）用的进程创建标志。
+
+    ⚠ 只能加 CREATE_NO_WINDOW，**不要加 DETACHED_PROCESS(0x8)**：
+    实测（2026-12-19）CREATE_NO_WINDOW | DETACHED_PROCESS 下 PowerShell 5.1 进程
+    会被创建，但脚本根本不执行（marker 文件没生成、apply_update.log 没有）→
+    应用内更新静默失败。单独 CREATE_NO_WINDOW 正常。
+    """
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
 def apply_update(setup_path: Path, exe_path: Path, pid: int | None = None,
                  spawn=None) -> Path:
     """
@@ -437,8 +448,7 @@ def apply_update(setup_path: Path, exe_path: Path, pid: int | None = None,
                            log_path=log),
         encoding="utf-8-sig",
     )
-    flags = (getattr(subprocess, "CREATE_NO_WINDOW", 0)
-             | getattr(subprocess, "DETACHED_PROCESS", 0))
+    flags = spawn_flags()
     cmd = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
            "-WindowStyle", "Hidden", "-File", str(script)]
     run = spawn or subprocess.Popen

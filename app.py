@@ -1588,6 +1588,31 @@ def selftest() -> int:
                         encoding="utf-8-sig")
                 finally:
                     _scr.unlink(missing_ok=True)
+            # 回归（2026-12-19 实测踩到）：apply_update 的启动 flags 必须让 PowerShell
+            # 真的执行脚本 —— CREATE_NO_WINDOW|DETACHED_PROCESS 时进程创建成功但脚本
+            # 不执行 → 应用内更新静默失败（没有 apply_update.log / 没安装）
+            import subprocess as _sp
+            import time as _ti
+            _marker = _P(_tdx.name) / "spawn_marker.txt"
+            _mps = _P(_tdx.name) / "spawn_marker.ps1"
+            _mps.write_text(
+                "Set-Content -LiteralPath '%s' -Value 'ok'\n" % _marker,
+                encoding="utf-8-sig")
+            _proc = _sp.Popen(
+                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                 "-WindowStyle", "Hidden", "-File", str(_mps)],
+                creationflags=_up.spawn_flags(), close_fds=True)
+            _ok_marker = False
+            for _ in range(60):
+                if _marker.is_file():
+                    _ok_marker = True
+                    break
+                _ti.sleep(0.2)
+            assert _ok_marker, "apply_update 的启动 flags 下 PowerShell 脚本没有执行"
+            try:
+                _proc.wait(timeout=10)
+            except Exception:
+                _proc.kill()
         finally:
             if _env_old is None:
                 _os.environ.pop("DSH_UPDATE_DIR", None)
