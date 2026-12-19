@@ -157,39 +157,6 @@ _DEFAULT_MIN_TURN_DEG = 0.0
 # 宽度上限只用来防止跨越极长的直道（那里谷一定很深，本就不会合并）。
 _DEFAULT_SHALLOW_ONLY = True
 
-# ---------------------------------------------------------------- 第二阶段
-# 第二阶段：补「大半径但总转角显著」的弯
-# ====================================
-#
-# ⚠ 为什么必须有这一阶段（2026-12-06 用户指出纽北缺失多个弯）
-# ----------------------------------------------------------
-# 第一阶段的第一句是 `runs = _runs(k > 1/300)` —— **硬阈值取连续段**。
-# 这意味着**半径全程大于 300 m 的弯根本不会成为一个"段"**，在第一步就被
-# 整体丢弃；后面的谷深合并、转角过滤都碰不到它。
-#
-# 实测纽北（25.18 km）被这样丢掉的区间：
-#   弧长 13279 m  ncp 0.527  **转角 155°**  长 1694 m  最急 R=281 m
-#   弧长  8223 m  ncp 0.327  **转角  80°**  长  941 m  最急 R=259 m
-#   弧长 21814 m  ncp 0.866  **转角  68°**  长 2749 m  最急 R=301 m
-#   共 14 处「转角≥20° 且长≥100 m 且最急 R<1200 m」未被标定
-# 这些是纽北典型的高速缓弯（Flugplatz / Schwedenkreuz / Kesselchen 一类）：
-# 半径一路 300~700 m，但**累计转过几十度**，肉眼和实车都明确是弯。
-#
-# 为什么不能直接把 radius 放宽
-# ----------------------------
-# 放宽到 800 m 会让纽北 71→93，但同时也把直道噪声放进来 ——
-# 实测新增的弯里有 **转角仅 3.1°/2.8°** 的近平直路段，
-# 且 monza 11→12、spa 16→19、勒芒 26→29、银石 16→18 全部变动
-# （这些数字都是用户/历史验证过的，不能动）。
-#
-# 所以拆成两阶段：**第一阶段原样不动**（保证已验证结果一个不变），
-# 第二阶段只在「第一阶段没覆盖到」的区间里找新弯，判据换成
-# **积分转角**（∫κds）而不是瞬时半径 —— 半径大不代表没转，转角才是
-# "这段路到底弯不弯"的实质度量。
-_DEFAULT_FILL_RADIUS = 800.0    # 第二阶段只在最急半径小于此值的区间里找
-_DEFAULT_FILL_TURN_DEG = 20.0   # 且该区间总转角至少这么大才算一个弯
-_DEFAULT_FILL_MIN_LEN = 100.0   # 且持续长度至少这么长（滤掉短抖动）
-
 # ---------------------------------------------------------------- 弯内再拆分
 # 「连续两个同向弯被识别成一个」—— 弯内 W 形半径分界（2026-12-07）
 # ==================================================================
@@ -258,46 +225,13 @@ _DEFAULT_INNER_MIN_DIFF = 1.5
 # 阶段一有大量 10~20° 的缓弯（那是既有行为，不该被这条影响）。
 _DEFAULT_INNER_MIN_TURN = 25.0
 
-# ---------------------------------------------------------------- 赛道级开关
-# 第二阶段默认 **关闭**，按赛道手动开启（2026-12-06 用户定）
-# ==========================================================
-#
-# 为什么需要赛道级开关
-# ------------------
-# 第二阶段的几何判据**无法区分「真正的高速缓弯」和「大半径直道微弯」**。
-# 实测两边的数值区间完全重叠：
-#
-#   赛道   补入的弯                      R       长      总转角
-#   纽北   T5（用户确认是弯）            340 m   433 m   35.4°
-#   勒芒   T1（**用户确认是直道**）      309 m   571 m   25.3°
-#   勒芒   T10（**直道**）               309 m  1981 m   39.4°
-#
-# 勒芒的"转角"大是因为路本来就长（1981 m 缓弧），不是因为它弯。
-# **接口除非引入人工标注，否则只能按赛道整体取舍** ——
-# 这属于"要不要把这条赛道的大半径弧算作弯"的领域判断，
-# 由用户按赛道决定，代码不猜。
-#
-# 默认关闭的理由
-# ------------
-# 已通过人工验证的四种赛道（monza/spa/silverstone/**勒芒**）中，
-# 勒芒被用户明确判定"多出来的那些是直道"。也就是说第二阶段**并非普适**，
-# 贸然默认开启会污染已验证的结果。所以默认 `False`，需要的赛道显式开启。
-#
-# 怎么开启
-# --------
-# 1) 代码里传参：`detect_corners(line, fill_sweepers=True)`
-# 2) 用户偏好（持久化在 `records/ui_state.json` 的 `corners_sweepers` 列表）：
-#       {"corners_sweepers": ["ks_nordschleife:endurance"]}
-#    键格式 `track:layout`（layout 为空时只写 track）。
-# 见 `sweepers_enabled_for()`。
-SWEEPERS_DEFAULT = False
+# ---------------------------------------------------------------- 赛道键
+def track_key(track: str, layout: str = "") -> str:
+    """赛道键 `track:layout`（layout 为空只写 track；去掉 layout_ 前缀）。
 
-# 偏好键名（写进 ui_state.json）
-UI_KEY_SWEEPERS = "corners_sweepers"
-
-
-def sweeper_key(track: str, layout: str = "") -> str:
-    """赛道级开关的键：`track:layout`，layout 为空时只用 track。"""
+    人工弯道等按赛道存储都用它（2026-12-19 删除补缓弯开关后由
+    `sweeper_key` 更名而来，旧的 `sweeper_key` 别名保留给外部兼容）。
+    """
     t = (track or "").strip().lower()
     l = (layout or "").strip().lower()
     if l.startswith("layout_"):
@@ -305,56 +239,16 @@ def sweeper_key(track: str, layout: str = "") -> str:
     return f"{t}:{l}" if l else t
 
 
-def sweepers_enabled_for(track: str, layout: str = "") -> bool:
-    """
-    该赛道是否开启了第二阶段的缓弯补充。
+# 兼容别名（2026-12-19 前叫 sweeper_key）
+sweeper_key = track_key
 
-    偏好存在 `records/ui_state.json` 的 `corners_sweepers`（list[str]），
-    元素是 `sweeper_key()` 的格式。同时接受只写 track 的通配写法
-    （如 `"ks_nordschleife"` 对任意布局生效）。
-    """
-    from .records import load_ui_state
-
-    state = load_ui_state()
-    raw = state.get(UI_KEY_SWEEPERS) or []
-    if not isinstance(raw, (list, tuple)):
-        return SWEEPERS_DEFAULT
-
-    def _variants(item: str) -> set[str]:
-        """
-        一个偏好项可能对应的所有键写法。
-
-        ⚠ 关键点：`sweeper_key()` 会把 layout 的 `layout_` 前缀**去掉**，
-        但用户在 ui_state.json 里很可能就照目录名写成
-        `ks_nordschleife:layout_endurance`。两边都要归一化，否则对不上
-        （2026-12-06 实测：写成 layout_endurance 时开关完全失效）。
-        """
-        k = item.strip().lower()
-        if not k:
-            return set()
-        head, tail = (k.split(":", 1) + [""])[:2] if ":" in k else (k, "")
-        out = {k}
-        if not tail:                       # 只写了 track → 通配所有布局
-            out.add(head)
-            return out
-        bare = tail[len("layout_"):] if tail.startswith("layout_") else tail
-        out.add(f"{head}:{bare}")
-        out.add(f"{head}:layout_{bare}")
-        return out
-
-    want = _variants(sweeper_key(track, layout))
-    want |= _variants(sweeper_key(track, ""))      # track 通配写法也认
-    for item in raw:
-        if isinstance(item, str) and (_variants(item) & want):
-            return True
-    return SWEEPERS_DEFAULT
 
 # 半径分级（米）。按赛车通行习惯：
 #   发夹 <40 / 慢速 40~90 / 中速 90~150 / 高速 150~300
 # 上界 300 与第一阶段的判定阈值一致 —— 第一阶段出来的弯必然 <300 m，
 # 所以"高速弯"是 150~300 m 这一档。
-# 另有 `GRADE_SWEEPER_MIN = 300`：>=300 m 且转角显著的归「高速缓弯」，
-# 只由第二阶段（补缓弯）产生，见 `_DEFAULT_FILL_RADIUS` 的说明。
+# 另有 `GRADE_SWEEPER_MIN = 300`：>=300 m 归「高速缓弯」（人工弯道标注
+# 长缓弯时会用到；自动识别第一阶段只认半径 <300 m 的弯）。
 #
 # ⚠ 中速/高速的分界 180 → **150**（2026-12-08 用户要求）
 # ------------------------------------------------------
@@ -401,10 +295,9 @@ def grade_of(radius: float) -> str:
     """
     按最小半径给出弯急程度分级。
 
-    `>= 300 m` 归为「高速缓弯」（`sweeper`）—— 第一阶段的弯全部来自
-    `k > 1/300` 的连续段，半径必 <300 m，所以不会落到这一档；
-    这一档只由第二阶段（补缓弯）产生，用来在图上**区分"大半径但转角显著"**
-    与真正的"高速弯"，避免把两者混为一谈。
+    `>= 300 m` 归为「高速缓弯」（`sweeper`）。自动识别只认 `k > 1/300`
+    的连续段（半径 <300 m），不会落到这一档；这一档留给地图人工标定的
+    长缓弯（`source="manual"`），用来区分"大半径但转角显著"与高速弯。
     """
     if radius < GRADE_HAIRPIN:
         return "hairpin"
@@ -434,7 +327,7 @@ class Corner:
     i_apex: int = 0
     i_end: int = 0
     turn_deg: float = 0.0       # 本区间总转角 ∫κds（度）
-    source: str = "core"        # "core" = 第一阶段；"sweeper" = 第二阶段补的
+    source: str = "core"        # "core" = 自动识别；"manual" = 地图人工标定
     # 同源弯分组（2026-12-08 新增）。同一个弯被 `_split_inner_corners`
     # 拆成几段时，这几段共享同一个 group 值（原弯的序号）；未拆分的是 -1。
     # 用途：刹车区延申时「连续弯只有第一个延申」，判据就是 group 相同。
@@ -448,11 +341,6 @@ class Corner:
     @property
     def grade_name(self) -> str:
         return GRADE_NAMES[self.grade]
-
-    @property
-    def is_sweeper(self) -> bool:
-        """是否是第二阶段补进来的「大半径但转角显著」的缓弯。"""
-        return self.source == "sweeper"
 
     @property
     def length(self) -> float:
@@ -732,10 +620,6 @@ def detect_corners(line: AILine,
                    min_turn_deg: float = _DEFAULT_MIN_TURN_DEG,
                    median: int = _DEFAULT_MEDIAN,
                    smooth: int = _DEFAULT_SMOOTH,
-                   fill_sweepers: bool | None = None,
-                   fill_radius: float = _DEFAULT_FILL_RADIUS,
-                   fill_turn_deg: float = _DEFAULT_FILL_TURN_DEG,
-                   fill_min_len: float = _DEFAULT_FILL_MIN_LEN,
                    inner_split: bool = _DEFAULT_INNER_SPLIT,
                    inner_ratio: float = _DEFAULT_INNER_RATIO,
                    inner_min_rise: float = _DEFAULT_INNER_MIN_RISE,
@@ -753,13 +637,6 @@ def detect_corners(line: AILine,
     max_gap       间隙上限（m）；浅谷时用此限制，深谷不受限制
     deep_ratio    谷内半径 > `radius × deep_ratio` → 两弯之间的**真分界**
     min_turn_deg  区间总转角下限（默认 0=关闭），更小的视为缓弧不算弯
-    fill_sweepers 是否执行第二阶段（补大半径缓弯）。
-                  **默认 None = 按赛道级开关决定**（见 `sweepers_enabled_for`，
-                  默认关闭，需在 ui_state.json 里显式开启该赛道）。
-                  传 True/False 可强制覆盖。
-    fill_radius   第二阶段的最急半径上限（默认 800 m）
-    fill_turn_deg 第二阶段的积分转角下限（默认 20°）
-    fill_min_len  第二阶段的最短长度（默认 100 m）
     inner_split   是否把「弯内 W 形半径分界」处的一弯拆成多个（默认开）
     inner_ratio   拆分所需的半径回升倍数（默认 2.0）
     inner_min_rise 拆分所需的最小回升量（默认 15 m）
@@ -768,28 +645,20 @@ def detect_corners(line: AILine,
 
     实现要点
     --------
-    **两个阶段，互不改写。**
-
-    阶段一：`阈值 → 连续段 →（按谷深合并）→ 丢弃过短 → 丢弃转角过小`
+    自动识别：`阈值 → 连续段 →（按谷深合并）→ 丢弃过短 → 丢弃转角过小`
       ① 合并那一步看**谷深**而不是宽度（2026-12-06 修正）：
          只按宽度合并会把紧凑连续弯并成一个（monza Rettifilo 两弯间只有
          3 m，但谷内半径 3257 m，必须分开）；反过来只看宽度又会漏掉
          monza T3/T4（间隙 96 m，但谷内半径 411 m —— 同一个长缓弯被切开）。
       ② 转角那一步是"这一段到底像不像一个弯"的最终把关：
          半径阈值只管瞬时弯曲程度，R=275 m 的 56 m 小段只转 11°。
+    2026-12-19 已删除「第二阶段补缓弯」及其赛道级开关（用户要求）——
+    长缓弯改由地图人工弯道标定补充（records/manual_corners.json）。
 
-    阶段二（`fill_sweepers`）：**只在阶段一没覆盖的区间里**找
-      最急半径 <`fill_radius` 且 ∫κds >= `fill_turn_deg` 且长 >=`fill_min_len`。
-      因为阶段一第一句是 `k > 1/th` 的硬阈值 —— **半径全程大于阈值的长缓弯
-      在第一步就被整体丢弃**，后面的判据碰不到它。纽北这类高速赛道
-      因此系统性漏弯（实测 14 处，最大转角 155°），见 `_DEFAULT_FILL_RADIUS`。
-
-    两阶段结果按 ncp 合并、统一重编号，并按来源标 `source`。
+    结果按 ncp 排序、统一重编号 1..N，并按来源标 `source`。
     """
     if line is None or line.n < 10:
         return []
-    if fill_sweepers is None:
-        fill_sweepers = sweepers_enabled_for(line.track, line.layout)
     s, k, ncp = curvature_profile(line, median, smooth)
     total = s[-1] if len(s) else 0.0
     if total <= 0:
@@ -799,14 +668,7 @@ def detect_corners(line: AILine,
     th = 1.0 / max(1e-6, radius)
     runs = _runs(k > th)
     if not runs:
-        if not fill_sweepers:
-            return []        # 整条赛道没有一个"瞬时半径 < radius"的段（如 yatabe/ks_drag），
-        # 仍然要走第二阶段 —— 那里可能有转角显著的缓弯。
-        out = _fill_sweepers([], line, s, k, ncp,
-                             fill_radius, fill_turn_deg, fill_min_len)
-        for n2, c in enumerate(out, 1):
-            c.index = n2
-        return out
+        return []        # 整条赛道没有一个"瞬时半径 < radius"的段（如 yatabe/ks_drag）
 
     # ① 合并"同一弯被切开"的片段
     #    判据：间隙内曲率**没有跌落够深** → 还在同一个弯里
@@ -873,31 +735,19 @@ def detect_corners(line: AILine,
             i_start=int(a), i_apex=int(km), i_end=int(b),
             turn_deg=tdeg, source="core"))
 
-    # ================= 阶段一补充：拆开弯内 W 形分界 =================
-    # 必须在第二阶段之前 —— 第二阶段按「未被覆盖区间」找缓弯，
-    # 先拆分能让覆盖范围更准确。
+    # ================= 补充：拆开弯内 W 形分界 =================
     if inner_split and corners:
         corners = _split_inner_corners(corners, line, s, k, ncp,
                                        inner_ratio, inner_min_rise,
                                        inner_min_turn)
 
-    # ================= 第二阶段：补大半径但转角显著的缓弯 =================
-    if fill_sweepers:
-        extra = _fill_sweepers(corners, line, s, k, ncp,
-                               fill_radius, fill_turn_deg, fill_min_len)
-        if extra:
-            corners = corners + extra
-
-    # ================= 第三阶段：刹车区延申 =================
-    # 必须在**重编号之前** —— 延申只改区间，不影响弯的顺序；
-    # 而 `_extend_brake_zone` 里用 `c.index` 当同源组号，
-    # 重编号会覆盖它（见 Corner.group 的说明）。
+    # ================= 刹车区延申（必须在重编号之前）=================
+    # 延申只改区间，不影响弯的顺序；而 `_extend_brake_zone` 里用
+    # `c.index` 当同源组号，重编号会覆盖它（见 Corner.group 的说明）。
     if extend_brake_zone and corners:
         corners = _extend_brake_zone(corners, line, extend_gap)
 
-    # 统一重编号 —— **无条件执行**。
-    # 踩过：原来只在 `if extra:` 分支里重编号，于是「有拆分但没缓弯补充」
-    # 的赛道，拆出来的段 index 仍是 0（图上显示一堆 T0）。
+    # 统一重编号 1..N —— 无条件执行。
     corners = sorted(corners, key=lambda c: c.ncp_start)
     for n2, c in enumerate(corners, 1):
         c.index = n2
@@ -1123,100 +973,203 @@ def _split_inner_corners(corners: list[Corner], line, s: np.ndarray,
     return out
 
 
-def _fill_sweepers(corners: list[Corner], line, s: np.ndarray,
-                   k: np.ndarray, ncp: np.ndarray,
-                   fill_radius: float, fill_turn_deg: float,
-                   fill_min_len: float) -> list[Corner]:
-    """
-    第二阶段：在**第一阶段没覆盖到**的区间里补「大半径但转角显著」的弯。
-
-    为什么需要它、为什么不能直接放宽 radius，见 `_DEFAULT_FILL_RADIUS`
-    上面那段实测说明（纽北有 14 处转角 20°~155° 的弯被硬阈值整段丢掉）。
-
-    判据（三条全满足才算）
-    --------------------
-    ① 段内**最急**半径 < `fill_radius`（默认 800 m）——排除接近直线的路段
-    ② 段内**积分转角** ∫κds >= `fill_turn_deg`（默认 20°）——
-      这是核心：半径大不代表没转，转角才度量"这段路弯不弯"
-    ③ 长度在 `[fill_min_len, 赛道全长 × fill_max_frac]` 之间（默认 100 m ~ 35%）
-
-    ⚠ ③ 的长度上限是踩出来的（2026-12-06，yatabe 暴露）
-    --------------------------------------------------
-    只按 ①② 判，`yatabe`（一条 5.18 km 的**闭合环**，全赛道没有任何
-    R<300 的段）会让"未被覆盖区间"变成**整条赛道**：5177 m、∫κds 375°，
-    于是整条赛道被判成一个"弯"。
-    **一个弯不可能占整条赛道的三分之一**，加长度上限即解决。
-
-    为什么**不用「净转角」判**（试过，更糟）
-    ------------------------------------
-    自然想到"闭合环的净转角为 0，用它排除"。但实测纽北被它误杀 5 处
-    **真正的复合弯**：
-      弧长 13759 m  ∫κds **155°**  长 1703 m  ← 纽北最长的一段连续弯
-      弧长 21828 m  ∫κds **68°**   长 2774 m
-      弧长 13279 m  ∫κds  35° ...
-    这些是 S 弯 / 连续弯组合：**转角累加很大，但首末方向可能相近**
-    （转过去又转回来）。拿净转角当否决条件会把它们全部丢掉。
-    所以只用长度上限 —— 它只排除"整条赛道"这一种荒谬情况，
-    对任何真实弯（哪怕 2.7 km 的纽北长复合弯）都没有影响。
-
-    ⚠ 阶段一已覆盖的区间**一律跳过**，绝不改写已有结论。
-    """
-    ds = line.median_spacing() or 1.0
-    n = len(k)
-    total_len = float(s[-1]) if len(s) else 0.0
-    covered = np.zeros(n, dtype=bool)
-    for c in corners:
-        covered[c.i_start:c.i_end + 1] = True
-
-    max_len = total_len * 0.35
-    out: list[Corner] = []
-    i = 0
-    while i < n:
-        if covered[i]:
-            i += 1
-            continue
-        j = i
-        while j + 1 < n and not covered[j + 1]:
-            j += 1
-        seg_k = k[i:j + 1]
-        seg_s = s[i:j + 1]
-        seglen = float(seg_s[-1] - seg_s[0]) if len(seg_s) > 1 else 0.0
-        if (seglen >= fill_min_len and seglen <= max_len
-                and len(seg_k) >= 2):
-            deg = float(np.degrees(np.trapezoid(seg_k, seg_s)))
-            rmin_in = 1.0 / max(float(seg_k.max()), 1e-12)
-            if deg >= fill_turn_deg and rmin_in < fill_radius:
-                km = i + int(np.argmax(seg_k))
-                p = line.points
-                q0 = max(0, km - 8)
-                q2 = min(line.n - 1, km + 8)
-                v1x = p[km, 0] - p[q0, 0]
-                v1z = p[km, 2] - p[q0, 2]
-                v2x = p[q2, 0] - p[km, 0]
-                v2z = p[q2, 2] - p[km, 2]
-                cross = v1x * v2z - v1z * v2x
-                out.append(Corner(
-                    index=0,          # 排序后统一重编号
-                    ncp_start=float(ncp[i]), ncp_apex=float(ncp[km]),
-                    ncp_end=float(ncp[j]),
-                    s_start=float(seg_s[0]), s_apex=float(s[km]),
-                    s_end=float(seg_s[-1]),
-                    radius_min=rmin_in,
-                    direction="L" if cross > 0 else "R",
-                    i_start=int(i), i_apex=int(km), i_end=int(j),
-                    turn_deg=deg, source="sweeper"))
-        i = j + 1
-    return out
-
-
 def corners_for_session(sess, **kw) -> list[Corner]:
     """
     由 Session 找对应赛道的 AI 线并识别弯道。找不到 AI 线返回 []。
+
+    2026-12-19：若该赛道有人工标定的弯区间（records/manual_corners.json），
+    自动识别结果与人工弯道合并（人工覆盖其弯心落在区间内的自动弯道），
+    按 ncp 排序重新编号。
     """
     line = ai_line_for_session(sess)
     if line is None:
         return []
-    return detect_corners(line, **kw)
+    corners = detect_corners(line, **kw)
+    try:
+        st = getattr(sess, "static", None)
+        if st is not None:
+            ranges = load_manual_ranges(
+                getattr(st, "track", "") or "",
+                getattr(st, "trackConfiguration", "") or "")
+            if ranges:
+                corners = merge_manual_corners(line, corners, ranges)
+    except Exception:
+        pass
+    return corners
+
+
+# ====================================================================
+# 人工弯道标定（2026-12-19 新增）
+# ====================================================================
+# 为什么需要：自动识别（曲率阈值）对缓弯/连续弯/特殊布局有时不准（见本文件
+# 开头的说明）。用户要求能在地图上点选「弯起点」「弯终点」直接圈定弯道，
+# 弯号与弯道类型由 AI 线几何自动计算（与自动弯道同一套 Corner 结构）。
+# 存储：records/manual_corners.json —— {赛道键: {"corners":[{"start":ncp,
+# "end":ncp}], "updated": "..."}}；赛道键用 track_key(track, layout)。
+
+MANUAL_CORNERS_FILE = "manual_corners.json"
+
+
+def _manual_path():
+    from .session import app_root
+    return app_root() / "records" / MANUAL_CORNERS_FILE
+
+
+def load_manual_ranges(track: str, layout: str = "") -> list[tuple[float, float]]:
+    """读取某赛道的人工标定弯区间 [(ncp_start, ncp_end), ...]（升序）。"""
+    import json
+    p = _manual_path()
+    if not p.exists():
+        return []
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    if not isinstance(data, dict):
+        return []
+    key = track_key(track, layout)
+    rec = data.get(key)
+    if not isinstance(rec, dict):
+        return []
+    out: list[tuple[float, float]] = []
+    for it in rec.get("corners") or []:
+        try:
+            a = float(it["start"])
+            b = float(it["end"])
+        except Exception:
+            continue
+        if 0.0 <= a < b <= 1.0:
+            out.append((a, b))
+    out.sort()
+    return out
+
+
+def save_manual_range(track: str, layout: str, ncp_start: float,
+                      ncp_end: float) -> bool:
+    """添加一段人工弯区间并写盘；无效区间（太短/越界）返回 False。"""
+    import json
+    from datetime import datetime
+    a, b = sorted((float(ncp_start), float(ncp_end)))
+    if not (0.0 <= a < b <= 1.0) or (b - a) < 0.002:
+        return False
+    key = track_key(track, layout)
+    p = _manual_path()
+    data: dict = {}
+    if p.exists():
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(d, dict):
+                data = d
+        except Exception:
+            data = {}
+    rec = data.get(key) if isinstance(data.get(key), dict) else {}
+    uniq: dict[tuple[float, float], dict] = {}
+    for it in rec.get("corners") or []:
+        try:
+            la, lb = float(it["start"]), float(it["end"])
+        except Exception:
+            continue
+        if 0.0 <= la < lb <= 1.0:
+            uniq[(round(la, 5), round(lb, 5))] = {
+                "start": round(la, 5), "end": round(lb, 5)}
+    uniq[(round(a, 5), round(b, 5))] = {
+        "start": round(a, 5), "end": round(b, 5)}
+    data[key] = {
+        "corners": sorted(uniq.values(),
+                          key=lambda x: (x["start"], x["end"])),
+        "updated": datetime.now().strftime("%Y-%m-%d %H:%M"),
+    }
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(data, ensure_ascii=False, indent=1),
+                     encoding="utf-8")
+    except OSError:
+        return False
+    return True
+
+
+def clear_manual_ranges(track: str, layout: str = "") -> int:
+    """清除某赛道的人工弯道，返回清掉的条数。"""
+    import json
+    key = track_key(track, layout)
+    p = _manual_path()
+    if not p.exists():
+        return 0
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return 0
+    if not isinstance(data, dict) or key not in data:
+        return 0
+    rec = data.pop(key)
+    n = len(rec.get("corners") or []) if isinstance(rec, dict) else 0
+    try:
+        p.write_text(json.dumps(data, ensure_ascii=False, indent=1),
+                     encoding="utf-8")
+    except OSError:
+        pass
+    return n
+
+
+def _corner_from_manual(line, s, k, ncp, a_ncp, b_ncp) -> Corner | None:
+    """ncp 区间 → 按 AI 线几何计算出的 Corner（弯号稍后统一编）。"""
+    if line is None or line.n < 10 or s.size < 3:
+        return None
+    a, b = sorted((float(a_ncp), float(b_ncp)))
+    a = min(max(a, 0.0), 1.0)
+    b = min(max(b, 0.0), 1.0)
+    if b - a <= 1e-6:
+        return None
+    ia = max(0, min(int(np.searchsorted(ncp, a)), line.n - 1))
+    ib = max(0, min(int(np.searchsorted(ncp, b)), line.n - 1))
+    if ib <= ia:
+        return None
+    km = ia + int(np.argmax(k[ia:ib + 1]))
+    rmin = float(1.0 / max(float(k[km]), 1e-12))
+    q0 = max(0, km - 8)
+    q1 = min(line.n - 1, km)
+    q2 = min(line.n - 1, km + 8)
+    v1x = float(line.points[q1, 0] - line.points[q0, 0])
+    v1z = float(line.points[q1, 2] - line.points[q0, 2])
+    v2x = float(line.points[q2, 0] - line.points[q1, 0])
+    v2z = float(line.points[q2, 2] - line.points[q1, 2])
+    cross = v1x * v2z - v1z * v2x
+    try:
+        tdeg = float(np.degrees(np.trapezoid(k[ia:ib + 1], s[ia:ib + 1])))
+    except Exception:
+        tdeg = 0.0
+    return Corner(index=0, ncp_start=float(ncp[ia]), ncp_apex=float(ncp[km]),
+                  ncp_end=float(ncp[ib]), s_start=float(s[ia]),
+                  s_apex=float(s[km]), s_end=float(s[ib]), radius_min=rmin,
+                  direction="L" if cross > 0 else "R", i_start=ia,
+                  i_apex=km, i_end=ib, turn_deg=tdeg, source="manual")
+
+
+def merge_manual_corners(line, auto: list[Corner],
+                         ranges: list[tuple[float, float]]) -> list[Corner]:
+    """
+    自动识别弯道 + 人工弯区间 → 合并结果（按 ncp 升序、重编号 1..N）。
+
+    人工覆盖规则：自动弯道的**弯心**落在某个人工区间内 → 被人工弯道替换。
+    """
+    if line is None or line.n < 10 or not ranges:
+        return auto
+    s, k, ncp = curvature_profile(line)
+    mans: list[Corner] = []
+    for a, b in ranges:
+        c = _corner_from_manual(line, s, k, ncp, a, b)
+        if c is not None:
+            mans.append(c)
+    if not mans:
+        return auto
+    kept = [c for c in auto
+            if not any(m.ncp_start - 1e-9 <= c.ncp_apex <= m.ncp_end + 1e-9
+                       for m in mans)]
+    out = kept + mans
+    out.sort(key=lambda c: c.ncp_start)
+    for i, c in enumerate(out, 1):
+        c.index = i
+    return out
 
 
 def corner_at(corners: Iterable[Corner], ncp: float,

@@ -8,11 +8,13 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-__version__ = "2.9.21"
-
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+from core.app_info import APP_VERSION, APP_NAME, REPO_URL  # noqa: E402
+
+__version__ = APP_VERSION
 
 
 def _version() -> None:
@@ -316,6 +318,10 @@ def selftest() -> int:
         _th.set_mode(_th.MODE_DARK)
         w = _App()
         try:
+            # 强制默认页签（用户可能保存了隐藏偏好；布局测试按默认验证）
+            from ui.app_settings import default_settings as _dset
+            w._settings = _dset()
+            w._apply_settings(initial=True)
             # ① 页签数（「赛道俯视」已删除，2026-12-08 又加了「姿态」页）
             assert w.nb.count() == 6, (
                 f"页签有 {w.nb.count()} 个，应为 6"
@@ -736,6 +742,9 @@ def selftest() -> int:
         assert len(ap._boxes) == 3, f"姿态面板应有 3 张图，实得 {len(ap._boxes)}"
         w = _App()
         try:
+            from ui.app_settings import default_settings as _dset
+            w._settings = _dset()
+            w._apply_settings(initial=True)
             assert hasattr(w, "attitude"), "主窗口缺少 attitude 面板"
             assert w.nb.count() == 6, (
                 f"页签应有 6 个（含「姿态」），实得 {w.nb.count()}")
@@ -819,6 +828,880 @@ def selftest() -> int:
         assert extended > 0, "没有任何弯被延申，规则没生效"
         return (f"({checked} 弯检查, {extended} 个延申, 连续弯豁免/不重叠 OK)")
     report("brake_zone_extend", _brake_zone_extend)
+
+    # 4a6) 实时「仪表模式」（2026-12-18 新增）
+    def _live_dashboard() -> str:
+        """
+        验证实时页「仪表模式」：三态切换 + 数据显示 + 参数弹窗 + 视图切换。
+
+        为什么必查
+        ---------
+        仪表是纯自绘控件，接线漏了不会报错 —— 只会显示一堆 "--" 或
+        永远停在未连接页。所以判据要同时覆盖：
+          ① LiveSession 有 `extra` 容器（仪表用的附加字段）
+          ② DashPanel 状态机：off → (连接) loading → main → (断开) off
+          ③ tick 后数据齐全：速度/计时/圈号/BB/RC/ERS/MODE/DRS/电量/挡位/胎温胎压
+          ④ 差距配色：正红负绿（gap_color）
+          ⑤ BB 变化触发参数全屏弹窗（参考 bb 图）
+          ⑥ LivePanel 的「仪表模式」勾选框切换两个视图
+        """
+        import numpy as np
+        from PySide6.QtWidgets import QApplication
+        from core.live import LiveSession
+        from core.session import Frame, Lap
+        from ui.dash_panel import (COL_GREEN, COL_RED, DashPanel, gap_color)
+        from ui.qt_live_panel import LivePanel
+
+        # ① LiveSession 有 extra
+        ls = LiveSession(sample_hz=10.0)
+        assert isinstance(getattr(ls, "extra", None), dict), \
+            "LiveSession 缺少 extra（仪表附加字段容器）"
+        # ①b 会话重置与正常跨线的先后顺序（2026-12-18 用户实测：
+        # mini 残留 → 修完又变成「跑完一圈没记录」）。真实数据 monza_raw
+        # 里正常跨线是：iCurrentTime 先归零(cl 不变)，下一帧 completedLaps
+        # 才 +1。归零时**不能立刻清空**旧圈帧（否则整圈被扔、下一帧
+        # cl 递增时残段≤10 帧又被丢弃 → 这圈永远进不了 self.laps）。
+        from types import SimpleNamespace as _NS
+        # 正常跨线：归零帧 + 下一帧 cl 递增 → 必须记录完整一圈
+        lsr = LiveSession(sample_hz=10.0)
+        for i in range(15):
+            lsr._update_laps(
+                Frame(t=i * 0.7, ncp=0.1 + i * 0.05, x=float(i),
+                      completedLaps=0),
+                _NS(iCurrentTime=1000 + i * 700))
+        lsr._update_laps(
+            Frame(t=10.0, ncp=0.001, x=99.0, completedLaps=0),
+            _NS(iCurrentTime=20))                 # iCurrentTime 先归零
+        lsr._update_laps(
+            Frame(t=10.03, ncp=0.002, x=100.0, completedLaps=1,
+                  lastLapMs=10000),
+            _NS(iCurrentTime=40))                 # 下一帧 cl 才递增
+        assert len(lsr.laps) == 1, (
+            f"正常跨线(计时先归零、cl 下一帧递增)未记录圈: {len(lsr.laps)}")
+        assert abs(lsr.laps[0].lap_time_s - 10.0) < 1e-6, (
+            f"圈速不对: {lsr.laps[0].lap_time_s}")
+        assert lsr.laps[0].valid, "正常跨线的圈应有效"
+
+        # 出场圈不计圈：iCurrentTime 归零但 cl 一直不变 → 5 帧后截掉旧残段，
+        # 从归零帧起算新圈（否则 mini sector 残留旧圈数据）
+        ls._prev_cl = 0
+        ls._prev_cur_ms = 106000
+        ls._cur_lap_frames = [Frame(t=i * 0.1, ncp=0.5 + i * 0.001)
+                              for i in range(12)]
+        ls._time_reset_idx = None
+        ls._time_reset_age = 0
+        reset_f = Frame(t=2.0, ncp=0.001, completedLaps=0)
+        ls._update_laps(reset_f, _NS(iCurrentTime=100))
+        assert len(ls._cur_lap_frames) == 13, (
+            "iCurrentTime 归零时应先等 cl 跟上，不能立刻清空")
+        for j in range(5):
+            ls._update_laps(
+                Frame(t=2.1 + j * 0.05, ncp=0.01 + j * 0.01,
+                      completedLaps=0),
+                _NS(iCurrentTime=120 + j * 50))
+        assert len(ls._cur_lap_frames) == 6, (
+            f"cl 未跟上时应截到归零帧起的新圈，实得 {len(ls._cur_lap_frames)} 帧")
+        assert ls._cur_lap_frames[0] is reset_f, \
+            "新圈应从 iCurrentTime 归零帧开始"
+
+        # completedLaps 变小（重开/回菜单）仍立即清空旧残段
+        ls._cur_lap_frames = []
+        ls._time_reset_idx = None
+        ls._time_reset_age = 0
+        ls._prev_cur_ms = 0
+        for i in range(15):
+            ls._update_laps(
+                Frame(t=i * 0.1, ncp=0.1 + i * 0.04, x=float(i),
+                      completedLaps=0),
+                _NS(iCurrentTime=4000 + i * 100))
+        assert len(ls._cur_lap_frames) == 15
+        ls._prev_cl = 3
+        ls._cur_lap_frames = [Frame(t=0.1, ncp=0.2) for _ in range(12)]
+        ls._update_laps(Frame(t=3.0, ncp=0.05, completedLaps=0),
+                        _NS(iCurrentTime=6000))
+        assert len(ls._cur_lap_frames) == 1, (
+            "completedLaps 变小时后旧圈帧未清空")
+
+        class _S:
+            carModel = "gp_2026_sf26"
+            track = "spa_f1_2026"
+            trackConfiguration = ""
+            trackSplineLength = 7004.0
+            ersMaxJ = 4e6
+            hasHybrid = True
+            hasDRS = True
+            maxFuel = 100.0
+
+        class _Live:
+            def __init__(self):
+                self.static = _S()
+                self.connected = True
+                self.running = True
+                self.error = ""
+                self.auto_save_dir = None
+                self.saved_laps = []
+                self.sample_hz = 30.0
+                self.extra = {
+                    "current_time_ms": 102123, "brakeBias": 0.545,
+                    "drs": 1.0, "engineBrake": 1, "fuel": 80.0,
+                    "maxFuel": 100.0, "ersRecoveryLevel": 5,
+                    "ersPowerLevel": 6, "ersCharge": 0.78,
+                    "kersCurrentKJ": 800.0,
+                    "tc": 0.0, "abs": 0.12,
+                    "completedLaps": 1, "currentSectorIndex": 0,
+                    "lastSectorTime": 0, "best_time_ms": 0,
+                }
+                self.frames = [
+                    Frame(t=i * 0.1, kmh=213.0, gear=6,
+                          ncp=0.02 + 0.3 * i / 599,
+                          sector=0 if i < 200 else 1,
+                          ersCharge=0.78 - 0.2 * i / 599,
+                          ersPowerLevel=6,
+                          ersRecoveryLevel=5,
+                          tyresCoreTemp=(90, 90, 90, 90),
+                          tyresPressure=(23.0, 23.0, 23.0, 23.0),
+                          x=float(i), z=0.0)
+                    for i in range(600)]
+
+            def stats(self):
+                return {"frames": len(self.frames), "laps": 1,
+                        "latest": self.frames[-1], "running": True,
+                        "error": ""}
+
+            def current_lap_partial(self):
+                return Lap(index=2, start_frame=0,
+                           end_frame=len(self.frames) - 1,
+                           lap_time_s=self.frames[-1].t
+                           - self.frames[0].t,
+                           frames=self.frames, valid=False)
+
+            def best_lap(self):
+                return None
+
+        app = QApplication.instance() or QApplication([])
+        live = _Live()
+
+        # ② 状态机
+        w = DashPanel()
+        w.resize(718, 478)
+        assert w.state == "off", f"初始应为 off，实得 {w.state}"
+        w.on_connected(live)
+        assert w.state == "loading", \
+            f"连接后应先进入 loading 页，实得 {w.state}"
+        w.force_main()
+        assert w.state == "main", "应进入主界面"
+
+        # ③ 数据齐全（与参考图同值）
+        w.tick(live)
+        d = w._data
+        assert d.get("speed") == "213", f"速度不对: {d.get('speed')}"
+        assert d.get("time") == "1:42.123", f"计时不对: {d.get('time')}"
+        assert d.get("lap") == 2, f"圈号不对: {d.get('lap')}"
+        assert d.get("bb") == "54.5", f"BB 不对: {d.get('bb')}"
+        assert d.get("rc") == "50", f"RC 不对: {d.get('rc')}"
+        assert d.get("ers") == "6", f"ERS 不对: {d.get('ers')}"
+        assert d.get("mode") == "1", f"EB 不对: {d.get('mode')}"
+        assert d.get("drs") is True, "DRS 应显示"
+        # 单圈可用电量：有车辆 ers.ini（MAX_KJ_PER_LAP）时按已放电量扣减；
+        # 没读到时退回 fuel/maxFuel
+        if w._ers_quota_kj:
+            used = 800.0                       # extra["kersCurrentKJ"] 本圈已用
+            exp_e = max(0.0, (w._ers_quota_kj - used) / w._ers_quota_kj)
+            assert abs(d.get("energy_pct", -1) - exp_e) < 1e-3, (
+                f"energy_pct {d.get('energy_pct')} != {exp_e}")
+        else:
+            assert abs(d.get("energy_pct", -1) - 0.8) < 1e-6, "电量不对"
+        assert abs(d.get("batt_pct", -1) - 0.78) < 1e-6, "batt_pct 不对"
+        assert d.get("gear_txt") == "6", f"挡位不对: {d.get('gear_txt')}"
+        # 挡位表按实际挡位数：有车辆 drivetrain.ini 用 COUNT；否则用见过的最高挡
+        assert d.get("gear_count") == int(w._gear_count or 6), (
+            f"gear_count 不对: {d.get('gear_count')}")
+        w._gear_count = 7
+        w.tick(live)
+        assert w._data.get("gear_count") == 7, "挡位表没有跟随 gear_count 变化"
+        w._gear_count = None
+        assert d.get("temps") == ["90"] * 4, "胎温不对"
+        assert d.get("press") == ["23"] * 4, "胎压不对"
+        assert d.get("press_f") == [23.0] * 4, "GT 胎压原值不对"
+        assert "rpm" in d and "max_rpm" in d, "缺 RPM 字段"
+        from core.car_data import assist_level_rank
+        assert "tc" in d and "abs" in d, "缺 TC/ABS 档位字段"
+        # 滑移率限值→档位（低→高排序映射）：0=关；非零按车型观测值取序号
+        _car = "gp_2026_sf26"            # FakeLive 的 static.carModel
+        assert d.get("tc") == 0, f"TC 限值 0 应显示 0 档: {d.get('tc')}"
+        r_lo = assist_level_rank("__selftest_car__", "abs", 0.09)
+        r_mid = assist_level_rank("__selftest_car__", "abs", 0.10)
+        r_hi = assist_level_rank("__selftest_car__", "abs", 0.12)
+        assert (r_lo, r_mid, r_hi) == (1, 2, 3), (
+            f"滑移率限值从低到高应映射 1/2/3 档: {r_lo},{r_mid},{r_hi}")
+        assert d.get("abs") == assist_level_rank(_car, "abs", 0.12), (
+            f"ABS 档位不对: {d.get('abs')}")
+
+        # ④ 差距配色
+        assert gap_color(0.5) == COL_RED, "正差距应红色"
+        assert gap_color(-0.5) == COL_GREEN, "负差距应绿色"
+        # 差距计算：ref 60s 一圈，当前进度 0.5 已用 31s → +1.0
+        w._ref_resampled = {
+            "ncp": np.linspace(0, 1, 101).tolist(),
+            "t": np.linspace(0, 60, 101).tolist(),
+        }
+        cur = Lap(index=1, start_frame=0, end_frame=50,
+                  frames=[Frame(t=i * 0.1, ncp=0.5 * i / 50.0)
+                          for i in range(51)])
+        g = w._gap(cur, 31.0)
+        assert g is not None and abs(g - 1.0) < 0.01, \
+            f"差距计算不对: {g}（应 ~+1.0）"
+        w._ref_resampled = None
+
+        # ⑤ BB 变化 → 弹出全屏参数页
+        live.extra["brakeBias"] = 0.555
+        w.tick(live)
+        assert w._overlay is not None and w._overlay[0] == "BB", \
+            f"BB 变化未触发参数弹窗: {w._overlay}"
+        assert w._overlay[1] == "55.5", f"弹窗数值不对: {w._overlay}"
+        from ui.dash_panel import PARAM_DISPLAY_SECONDS
+        assert abs(PARAM_DISPLAY_SECONDS - 1.0) < 1e-9, (
+            f"参数弹窗时长应为 1s，实为 {PARAM_DISPLAY_SECONDS}")
+        # EB（engine brake）标签与弹窗
+        live.extra["engineBrake"] = 2
+        w.tick(live)
+        assert w._overlay is not None and w._overlay[0] == "EB", (
+            f"EB 变化未触发弹窗: {w._overlay}")
+        assert w._overlay[1] == "2", f"EB 弹窗数值不对: {w._overlay}"
+
+        # ⑤b 参照圈动态刷新：没有历史记录时会话出现最快圈后自动接上
+        import time as _time
+        w._ref_lap = None
+        w._ref_resampled = None
+        sess_best = Lap(index=1, start_frame=0, end_frame=599,
+                        lap_time_s=60.0,
+                        frames=[Frame(t=i * 0.1, ncp=i / 599)
+                                for i in range(600)], valid=True)
+        live.best_lap = lambda: sess_best
+        w._ref_try_t = 0.0
+        w._refresh_ref(live, _time.monotonic() + 5.0)
+        assert w._ref_lap is sess_best, "会话最快圈未自动设为参照圈"
+
+        # ⑤c GT 风格：TC/ABS 配色、PREDICTED LAP = 最快圈 + DIFF、渲染
+        from ui.dash_panel import (COL_GT_BLUE, COL_GT_RED, gt_level_color,
+                                   gt_level_text, preview_pixmap)
+        assert gt_level_color(0) == COL_GT_RED, "TC/ABS 为 0 应红底"
+        assert gt_level_color(0.12) == COL_GT_BLUE, "TC/ABS 非零应蓝底"
+        assert gt_level_color(None) == COL_GT_RED, "缺数据应按 0（红底）"
+        assert gt_level_text(0) == "0" and gt_level_text(2) == "2" and \
+            gt_level_text(None) == "--", "TC/ABS 应显示档位文本"
+        w.tick(live)
+        d = w._data
+        assert d.get("fastest_s") is not None, "缺 FASTEST LAP 数据"
+        assert d.get("gap") is not None, "参照圈接上后 gap 不应为空"
+        assert abs(d["predicted_s"] - (d["fastest_s"] + d["gap"])) < 1e-6, \
+            "PREDICTED LAP 应 = 最快圈 + DIFF"
+        assert d.get("fastest_txt", "").count(":") == 1, "FASTEST LAP 文案不对"
+        w.set_style("gt")
+        w.tick(live)
+        pm_gt = w.grab()
+        assert pm_gt.width() > 0, "GT 仪表渲染失败"
+        w.set_style("f1")
+        for st in ("f1", "gt"):
+            pp = preview_pixmap(st, 120)
+            assert not pp.isNull() and pp.width() == 120, "预览图生成失败"
+
+        # ⑥ LivePanel 切换
+        p = LivePanel()
+        p.resize(1100, 700)
+        p.show()
+        app.processEvents()
+        try:
+            assert hasattr(p, "chk_dash"), "实时页缺少「仪表模式」勾选框"
+            assert p._view.count() == 2, \
+                f"实时页应有 2 个视图，实得 {p._view.count()}"
+            p.chk_dash.setChecked(True)
+            assert p._view.currentIndex() == 1, "勾选仪表模式后未切到仪表视图"
+            # 曲线区的空态提示层（_Overlay，父级 LivePanel、盖在 stacked view 上）
+            # 在仪表模式下必须隐藏，否则会盖住仪表和右侧选项栏
+            assert getattr(p, "_empty", None) is not None and p._empty.isHidden(), \
+                "仪表模式下空态提示层未隐藏（会盖住选项栏）"
+            # 自动打开置顶、锁比例、可调大小的悬浮窗
+            from PySide6.QtCore import Qt as _Qt
+            fw = p._float
+            assert fw is not None, "勾选仪表模式后未打开悬浮窗"
+            assert bool(fw.windowFlags() & _Qt.WindowStaysOnTopHint), \
+                "悬浮窗未置顶（WindowStaysOnTopHint）"
+            assert bool(fw.windowFlags() & _Qt.FramelessWindowHint), \
+                "悬浮窗未去掉标题栏（应为无边框 FramelessWindowHint）"
+            # 仪表选项栏：名字+预览图，点击切换风格（悬浮窗同步）
+            assert hasattr(p, "_dash_btns"), "仪表页缺少选项栏按钮"
+            assert {"f1", "gt"} <= set(p._dash_btns.keys()), \
+                "仪表选项栏应包含 F1 与 GT"
+            p._on_instrument_change("gt")
+            assert p.dashboard.style == "gt", "选项栏切换未生效"
+            assert fw.dash.style == "gt", "悬浮窗仪表风格未同步"
+            p._on_instrument_change("f1")
+            assert p.dashboard.style == "f1", "切回 F1 失败"
+            fw.resize(600, 120)
+            app.processEvents()
+            assert abs(fw.width() / max(1, fw.height()) - 359 / 239) < 0.05, (
+                f"悬浮窗比例未锁定: {fw.width()}x{fw.height()}")
+            # 用户实测路径（2026-12-19）：右键关闭悬浮窗 → 取消勾选、切回曲线，
+            # 同时恢复空态提示层；提示层必须只盖 glw 绘图区、不能盖住工具栏按钮
+            # （之前 _empty_hint 只把几何设成全尺寸，等下次 Resize 才 _sync）
+            fw.close()
+            app.processEvents()
+            assert not p.chk_dash.isChecked(), \
+                "关闭悬浮窗后未取消「仪表模式」勾选"
+            assert p._float is None, "关闭悬浮窗后引用未清空"
+            assert p._view.currentIndex() == 0, "关闭悬浮窗后未切回曲线视图"
+            assert not p._empty.isHidden(), \
+                "切回曲线视图且未连接时应恢复空态提示层"
+            g = p._empty.geometry()
+            gtl = p.glw.mapTo(p, p.glw.rect().topLeft())
+            assert abs(g.y() - gtl.y()) <= 2 and \
+                abs(g.height() - p.glw.height()) <= 2, (
+                f"提示层没对齐 glw（会盖住工具栏）: {g.getRect()} vs "
+                f"glw@({gtl.x()},{gtl.y()}) {p.glw.width()}x{p.glw.height()}")
+            assert not g.contains(p.chk_dash.mapTo(
+                p, p.chk_dash.rect().center())), "提示层盖住了工具栏按钮"
+            # 渲染三态不抛异常
+            for st in ("off", "loading", "main"):
+                if st == "off":
+                    w.on_disconnected()
+                elif st == "loading":
+                    w.on_connected(live)
+                else:
+                    w.force_main()
+                pm = w.grab()
+                assert pm.width() > 0 and pm.height() > 0, f"{st} 渲染失败"
+            # 断开回 off
+            w.on_disconnected()
+            assert w.state == "off", "断开后应回未连接页"
+        finally:
+            p.shutdown()
+            w.close()
+        return ("(三态 + 数据 + 差距/参照刷新 + 挡位表/电量数据源 + "
+                "参数弹窗 + 悬浮窗 + 视图切换 OK)")
+    report("live_dashboard", _live_dashboard)
+
+    # 3a) 设置页 + 数据驱动设置（2026-12-19）
+    def _app_settings() -> str:
+        from PySide6.QtWidgets import QApplication
+        from ui import theme as _th
+        from ui.app_settings import (SECTIONS, SUBPLOT_ITEMS, TAB_ITEMS,
+                                     default_settings, get_setting,
+                                     load_settings, normalize_settings,
+                                     set_setting, visible_tabs)
+        from ui.qt_mainwindow import App as _App
+        app = QApplication.instance() or QApplication([])
+        # ---- 纯表/状态层 ----
+        d0 = default_settings()
+        for k, _ in TAB_ITEMS:
+            assert d0["tabs"][k] is True
+        for p, k, _ in SUBPLOT_ITEMS:
+            assert d0["subplots"][f"{p}.{k}"] is True
+        assert get_setting(d0, "prefs/x_mode") == "time"
+        d1 = set_setting(d0, "tabs/attitude", False)
+        assert d1["tabs"]["attitude"] is False and d0["tabs"]["attitude"] is True
+        assert "attitude" not in visible_tabs(d1)
+        d2 = set_setting(d1, "subplots/main.ers", False)
+        assert d2["subplots"]["main.ers"] is False
+        d3 = set_setting(d2, "prefs/plot_fill", False)
+        assert get_setting(d3, "prefs/plot_fill") is False
+        d4 = set_setting(d3, "prefs/x_mode", "progress")
+        assert get_setting(d4, "prefs/x_mode") == "progress"
+        # 非法值 / 最后一页签 / 最后一子图 都要拒绝
+        bad = 0
+        for sid, val in (("tabs/__nope__", False), ("prefs/x_mode", "bad")):
+            try:
+                set_setting(d0, sid, val)
+            except (KeyError, ValueError):
+                bad += 1
+        assert bad == 2, "非法设置项未拒绝"
+        only_one = {"tabs": {k: (k == "live") for k, _ in TAB_ITEMS},
+                    "subplots": {f"{p}.{k}": True for p, k, _ in SUBPLOT_ITEMS},
+                    "prefs": {"plot_fill": True, "x_mode": "time"}}
+        try:
+            set_setting(only_one, "tabs/live", False)
+            raise AssertionError("最后一个页签被隐藏了")
+        except ValueError:
+            pass
+        sub_only = {"tabs": dict(d0["tabs"]),
+                    "subplots": {f"{p}.{k}": (f"{p}.{k}" == "main.pedal")
+                                 for p, k, _ in SUBPLOT_ITEMS},
+                    "prefs": {"plot_fill": True, "x_mode": "time"}}
+        try:
+            set_setting(sub_only, "subplots/main.pedal", False)
+            raise AssertionError("最后一个子图被隐藏了")
+        except ValueError:
+            pass
+        assert normalize_settings({"tabs": {"nope": False}, "prefs":
+                                   {"x_mode": "bad"}}) == d0
+        assert "tabs" in load_settings()
+
+        # ---- 界面层：入口 / 设置页 / 各设置生效 ----
+        _th.set_mode(_th.MODE_DARK)
+        w = _App()
+        dlg = None
+        try:
+            orig = w.get_settings()
+            w._settings = default_settings()
+            w._apply_settings(initial=True)
+            assert hasattr(w, "btn_settings"), "主窗口右上角缺「设置」入口"
+            w._open_settings()
+            app.processEvents()
+            dlg = w._settings_dlg
+            assert dlg is not None, "设置页未打开"
+            labels = [dlg._nav.item(i).text()
+                      for i in range(dlg._nav.count())]
+            assert labels == [name for _, name in SECTIONS], (
+                f"设置页左侧分类不对: {labels}")
+            assert set(dlg._theme_btns.keys()) == set(_th.MODES), \
+                "主题选项应有三态按钮（浅色/深色/跟随系统）"
+            # 设置页是无边框窗口（2026-12-19）：无系统标题栏；标题区可拖动、
+            # 四边/四角可拖拽调整大小
+            from PySide6.QtCore import QEvent, QPointF
+            from PySide6.QtCore import Qt as _Qt
+            from PySide6.QtGui import QMouseEvent
+            assert bool(dlg.windowFlags() & _Qt.FramelessWindowHint), \
+                "设置页应为无边框窗口（FramelessWindowHint）"
+            app.processEvents()
+            _g0 = dlg.pos()
+            _lp = (40, 22)                 # 标题区内的点
+            def _mev(_tp, _dx, _dy, _btns):
+                loc = QPointF(_lp[0], _lp[1])
+                glob = QPointF(dlg.x() + _lp[0] + _dx,
+                               dlg.y() + _lp[1] + _dy)
+                return QMouseEvent(_tp, loc, glob, _Qt.LeftButton, _btns,
+                                   _Qt.NoModifier)
+            dlg.mousePressEvent(_mev(QEvent.Type.MouseButtonPress, 0, 0,
+                                     _Qt.LeftButton))
+            dlg.mouseMoveEvent(_mev(QEvent.Type.MouseMove, 30, 24,
+                                    _Qt.LeftButton))
+            dlg.mouseReleaseEvent(_mev(QEvent.Type.MouseButtonRelease, 30, 24,
+                                       _Qt.NoButton))
+            app.processEvents()
+            assert (dlg.pos().x() - _g0.x(), dlg.pos().y() - _g0.y()) == (30, 24), (
+                f"标题区拖动未生效: {_g0} -> {dlg.pos()}")
+            _w0, _h0 = dlg.width(), dlg.height()
+            _lp = (dlg.width() - 2, dlg.height() - 2)   # 右下角热区内
+            dlg.mousePressEvent(_mev(QEvent.Type.MouseButtonPress, 0, 0,
+                                     _Qt.LeftButton))
+            dlg.mouseMoveEvent(_mev(QEvent.Type.MouseMove, 40, 30,
+                                    _Qt.LeftButton))
+            dlg.mouseReleaseEvent(_mev(QEvent.Type.MouseButtonRelease, 40, 30,
+                                       _Qt.NoButton))
+            app.processEvents()
+            assert dlg.width() >= _w0 + 35 and dlg.height() >= _h0 + 25, (
+                f"边缘拖拽调整大小未生效: {_w0}x{_h0} -> {dlg.width()}x{dlg.height()}")
+            # 主题三态按钮点击切换（不写盘：静默应用后恢复）
+            w._suppress_state_write = True
+            dlg._pick_theme(_th.MODE_LIGHT)
+            assert _th.get_mode() == _th.MODE_LIGHT, "主题按钮未切换主题"
+            assert dlg._theme_btns[_th.MODE_LIGHT].isChecked()
+            dlg._pick_theme(_th.MODE_DARK)
+            w._suppress_state_write = False
+            # 页签显隐
+            assert w.set_setting("tabs/attitude", False, persist=False)
+            assert w.nb.count() == len(TAB_ITEMS) - 1 and \
+                "attitude" not in w._visible_tabs, "隐藏页签未生效"
+            assert w.set_setting("tabs/attitude", True, persist=False)
+            assert w.nb.count() == len(TAB_ITEMS)
+            # 子图显隐
+            assert w.set_setting("subplots/main.ers", False, persist=False)
+            assert "ers" in w.plots._hidden_keys
+            assert w.plots.glw.ci.layout.rowMaximumHeight(2) == 0, \
+                "主曲线隐藏子图后行高未压到 0"
+            assert w.set_setting("subplots/tyres.0", False, persist=False) \
+                and 0 in w.tyres._hidden
+            assert w.set_setting("subplots/gg.gg", False, persist=False) \
+                and "gg" in w.gg._hidden
+            assert w.set_setting("subplots/delta.time", False, persist=False) \
+                and "time" in w.delta._hidden
+            assert w.set_setting("subplots/attitude.slip", False, persist=False) \
+                and "slip" in w.attitude._hidden
+            for sid in ("subplots/main.ers", "subplots/tyres.0",
+                        "subplots/gg.gg", "subplots/delta.time",
+                        "subplots/attitude.slip"):
+                w.set_setting(sid, True, persist=False)
+            # 偏好：填充 / X 轴默认
+            assert w.set_setting("prefs/plot_fill", False, persist=False)
+            assert w.plots._fill_enabled is False, "色块填充开关未生效"
+            assert w.set_setting("prefs/x_mode", "progress", persist=False)
+            assert w.seg_x.currentIndex() == 1 and \
+                w.plots._xmode == "progress", "X 轴默认模式未生效"
+            # 设置页的开关也能改（走 App.set_setting）
+            w._suppress_state_write = True
+            try:
+                cb = dlg._sub_checks["main.pwr"]
+                cb.setChecked(False)
+                app.processEvents()
+                assert "pwr" in w.plots._hidden_keys, "设置页勾选框未生效"
+                cb.setChecked(True)
+                assert "pwr" not in w.plots._hidden_keys
+            finally:
+                w._suppress_state_write = False
+            # 还原
+            w.set_setting("prefs/plot_fill", True, persist=False)
+            w.set_setting("prefs/x_mode", "time", persist=False)
+            w._settings = orig
+            w._apply_settings(initial=True)
+        finally:
+            try:
+                if dlg is not None:
+                    dlg.close()
+            except Exception:
+                pass
+            w.close()
+        return "(软件信息/主题三态/页签显隐/子图显隐/填充/X轴默认/拒绝非法值 OK)"
+    report("app_settings", _app_settings)
+
+    # 3c) 应用内更新（2026-12-19）：版本比较 / latest.json / 下载校验 / 更新脚本 / 设置页入口
+    def _updater() -> str:
+        import hashlib as _hl
+        import http.server as _http
+        import json as _json
+        import tempfile as _tf
+        import threading as _th
+        from pathlib import Path as _P
+        from core import updater as _up
+        from core.app_info import APP_VERSION as _AV
+
+        # 版本号与比较：第二位进位后的当前发布版本
+        assert _AV == "4.5.2", f"APP_VERSION 应为 4.5.2，实际 {_AV}"
+        assert _up.parse_version("v4.5.2") == (4, 5, 2)
+        assert _up.is_newer("4.5.3", "4.5.2")
+        assert not _up.is_newer("4.5.2", "4.5.2")
+        assert _up.is_newer("4.5.10", "4.5.2")
+        assert not _up.is_newer("4.5.2", "4.5.10")
+        assert _up.is_newer("5.0.0", "4.99.99")
+        for bad_ver in ("", "x.y", None):
+            try:
+                _up.parse_version(bad_ver)
+                raise AssertionError(f"非法版本号未拒绝: {bad_ver!r}")
+            except ValueError:
+                pass
+
+        # latest.json 解析 + 拒绝不安全/不完整内容
+        _good = {"version": "9.9.9",
+                 "url": "https://example.com/AC-Telemetry-Setup-v9.9.9-win64.exe",
+                 "sha256": "a" * 64, "size": 12, "notes": "test"}
+        _info = _up.parse_latest_json(_good)
+        assert _info.version == "9.9.9" and _info.can_auto_install
+        assert _info.asset_name == "AC-Telemetry-Setup-v9.9.9-win64.exe"
+        for _bad in ({**_good, "url": "http://example.com/x.exe"},
+                     {**_good, "sha256": "xyz"},
+                     {**_good, "url": "https://example.com/x.zip"},
+                     {}, "notdict"):
+            try:
+                _up.parse_latest_json(_bad)
+                raise AssertionError(f"非法 latest.json 未拒绝: {_bad!r}")
+            except _up.UpdateError:
+                pass
+
+        # fetch_latest：假 opener 模拟 latest.json 与 API 退路
+        class _Resp:
+            def __init__(self, body):
+                self._b = body
+
+            def read(self):
+                return self._b
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def _opener(req, timeout=None):
+            if "latest.json" in req.full_url:
+                return _Resp(_json.dumps(_good).encode())
+            raise OSError("api disabled")
+
+        _got = _up.fetch_latest(current="4.5.2", opener=_opener)
+        assert _got is not None and _got.version == "9.9.9"
+        assert _up.fetch_latest(current="9.9.9", opener=_opener) is None
+
+        _rel = {"tag_name": "v9.9.10", "body": "notes", "published_at": "2026-01-01",
+                "assets": [{"name": "AC-Telemetry-Setup-v9.9.10-win64.exe",
+                            "browser_download_url":
+                                "https://example.com/AC-Telemetry-Setup-v9.9.10-win64.exe",
+                            "size": 5}]}
+
+        def _opener_api(req, timeout=None):
+            if "api.github.com" in req.full_url:
+                return _Resp(_json.dumps(_rel).encode())
+            raise OSError("no latest.json")
+
+        _got2 = _up.fetch_latest(current="4.5.2", opener=_opener_api)
+        assert _got2 is not None and _got2.version == "9.9.10"
+        assert not _got2.can_auto_install, "无 sha256 的资产不应允许自动安装"
+
+        # 下载 + SHA-256：本地 HTTP server
+        _payload = b"MZ" + bytes(range(256)) * 4
+        _digest = _hl.sha256(_payload).hexdigest()
+
+        class _H(_http.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(_payload)))
+                self.send_header("Content-Type", "application/octet-stream")
+                self.end_headers()
+                self.wfile.write(_payload)
+
+            def log_message(self, *a):
+                pass
+
+        _srv = _http.ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        _th.Thread(target=_srv.serve_forever, daemon=True).start()
+        try:
+            with _tf.TemporaryDirectory() as _td:
+                _url = (f"http://127.0.0.1:{_srv.server_port}/"
+                        "AC-Telemetry-Setup-v9.9.9-win64.exe")
+                _gi = _up.UpdateInfo(
+                    version="9.9.9", url=_url, sha256=_digest, size=len(_payload),
+                    asset_name="AC-Telemetry-Setup-v9.9.9-win64.exe")
+                _seen = []
+                _p = _up.download_update(
+                    _gi, dest_dir=_P(_td), allow_insecure=True,
+                    progress=lambda d, t: _seen.append((d, t)))
+                assert _p.is_file() and _p.read_bytes() == _payload, "下载内容不符"
+                assert _seen and _seen[-1][0] == len(_payload), "进度回调未到末尾"
+                _bad = _up.UpdateInfo(
+                    version="9.9.9", url=_url, sha256="0" * 64,
+                    size=len(_payload),
+                    asset_name="AC-Telemetry-Setup-v9.9.9-win64.exe")
+                try:
+                    _up.download_update(_bad, dest_dir=_P(_td), allow_insecure=True)
+                    raise AssertionError("SHA-256 不匹配未拒绝")
+                except _up.UpdateError:
+                    pass
+                assert not (_P(_td) / _bad.asset_name).exists(), "校验失败残留文件"
+                try:
+                    _up.download_update(_gi, dest_dir=_P(_td))
+                    raise AssertionError("http 地址未拒绝")
+                except _up.UpdateError:
+                    pass
+        finally:
+            _srv.shutdown()
+            _srv.server_close()
+
+        # 更新脚本：等待进程、静默安装、重启；路径单引号转义
+        _sc = _up.build_apply_script(
+            _P(r"C:\Temp\it's\setup.exe"), _P(r"C:\Apps\AC遥测分析.exe"), pid=4321)
+        assert "Wait-Process -Id 4321" in _sc, "脚本未等待主进程退出"
+        assert "it''s\\setup.exe" in _sc, "脚本路径单引号未转义"
+        assert "/SILENT" in _sc and "AC遥测分析.exe" in _sc, "脚本缺少静默安装/重启"
+        # 更新脚本目录用 DSH_UPDATE_DIR 固定到临时目录：
+        # 打包版自检从非系统盘运行时，写 %TEMP% 可能被运行环境的沙箱拒绝。
+        import os as _os
+        _env_old = _os.environ.get("DSH_UPDATE_DIR")
+        _tdx = _tf.TemporaryDirectory()
+        try:
+            _os.environ["DSH_UPDATE_DIR"] = _tdx.name
+            with _tf.TemporaryDirectory() as _td:
+                _fake = _P(_td) / "setup.exe"
+                _fake.write_bytes(b"MZ")
+                _cmds = []
+                _scr = _up.apply_update(
+                    _fake, _P(_td) / "AC遥测分析.exe", pid=1,
+                    spawn=lambda *a, **k: _cmds.append((a, k)))
+                try:
+                    assert _cmds and "powershell.exe" in _cmds[0][0][0][0], \
+                        "未通过 powershell 启动更新脚本"
+                    assert _scr.is_file() and "/SILENT" in _scr.read_text(
+                        encoding="utf-8-sig")
+                finally:
+                    _scr.unlink(missing_ok=True)
+        finally:
+            if _env_old is None:
+                _os.environ.pop("DSH_UPDATE_DIR", None)
+            else:
+                _os.environ["DSH_UPDATE_DIR"] = _env_old
+            _tdx.cleanup()
+
+        # 设置页界面：入口 + 状态驱动
+        from PySide6.QtWidgets import QApplication as _QA
+        from ui.app_settings import PREF_ITEMS as _PI
+        from ui.qt_mainwindow import App as _App
+        app = _QA.instance() or _QA([])
+        assert any(it["key"] == "auto_update_check" for it in _PI), \
+            "偏好表缺少 auto_update_check"
+        w = _App()
+        try:
+            _ctrl = getattr(w, "update_ctrl", None)
+            assert _ctrl is not None, "App 缺少 update_ctrl"
+            assert callable(getattr(w, "_auto_check_update", None))
+            w._open_settings()
+            app.processEvents()
+            dlg = w._settings_dlg
+            assert dlg is not None
+            assert hasattr(dlg, "btn_update_check") and hasattr(dlg, "btn_update_install"), \
+                "设置页缺少更新按钮"
+            assert dlg.btn_update_check.isEnabled() and dlg.btn_update_install.isHidden()
+            _i = _up.UpdateInfo(
+                version="9.9.9",
+                url="https://example.com/AC-Telemetry-Setup-v9.9.9-win64.exe",
+                sha256="a" * 64, size=2000, notes="测试更新说明")
+            _ctrl.info = _i
+            _ctrl.state = "available"
+            _ctrl.message = "发现新版本 v9.9.9（当前 v4.5.2）"
+            _ctrl.state_changed.emit()
+            app.processEvents()
+            assert not dlg.btn_update_install.isHidden()
+            assert dlg.btn_update_install.text() == "下载并安装"
+            assert dlg.lbl_update_notes.text() == "测试更新说明"
+            _ctrl.state = "downloading"
+            _ctrl.progress = (500, 2000)
+            _ctrl.state_changed.emit()
+            app.processEvents()
+            assert not dlg.progress_update.isHidden()
+            assert dlg.progress_update.value() == 500 and \
+                dlg.progress_update.maximum() == 2000
+            assert "25%" in dlg.lbl_update_status.text()
+            _ctrl.state = "ready"
+            _ctrl.state_changed.emit()
+            app.processEvents()
+            assert dlg.btn_update_install.text() == "立即安装并重启"
+            _ctrl._on_checked(None, "boom")
+            assert _ctrl.state == "error" and "失败" in _ctrl.message
+            _ctrl._on_checked(None, None)
+            assert _ctrl.state == "up_to_date" and _ctrl.info is None
+            _ctrl._on_downloaded(None, "bad sha")
+            assert _ctrl.state == "error"
+            _ctrl.info = _up.UpdateInfo(
+                version="9.9.9", url="https://example.com/x.exe", sha256="")
+            _ctrl.state = "available"
+            _ctrl.state_changed.emit()
+            app.processEvents()
+            assert dlg.btn_update_install.text() == "打开下载页", \
+                "无 SHA-256 时应只能手动下载"
+            dlg.close()
+        finally:
+            w.close()
+        return "(版本比较/latest.json/下载SHA256/更新脚本/设置页入口 OK)"
+    report("updater", _updater)
+
+    # 3b) 赛道图：鼠标悬停数据 + 人工弯道标定（2026-12-19）
+    def _track_hover_calib() -> str:
+        import math
+        import numpy as np
+        from pathlib import Path as _P
+        from types import SimpleNamespace as _NS
+        from PySide6.QtCore import QPointF
+        from PySide6.QtWidgets import QApplication as _QA
+        from core.session import Frame as _F, Lap as _L
+        from ui.track_panel import TrackPanel as _TP
+        from core.ai_line import AILine as _AI
+        from core.corners import (GRADE_NAMES, clear_manual_ranges,
+                                  detect_corners, load_manual_ranges,
+                                  merge_manual_corners, save_manual_range)
+        app = _QA.instance() or _QA([])
+        # ---- 悬停：4 圈（来自不同圈速 / ERS 档位有变/不变）----
+        n = 200
+
+        def mk_lap(idx, lt, ers_mode):
+            fs = []
+            for i in range(n):
+                a = 2 * math.pi * i / (n - 1)
+                x = 150.0 + 100.0 * math.cos(a)
+                z = 60.0 * math.sin(a)
+                f = _F(t=lt * i / (n - 1), x=x, z=z, ncp=i / (n - 1),
+                       kmh=120.0 + 30.0 * math.sin(a),
+                       gas=0.6, brake=0.2)
+                if ers_mode == "vary":
+                    f.ersPowerLevel = [1, 2, 3, 2][min(3, i // 50)]
+                elif ers_mode == "const":
+                    f.ersPowerLevel = 2
+                fs.append(f)
+            return _L(index=idx, start_frame=0, end_frame=n - 1,
+                      lap_time_s=lt, frames=fs, valid=True)
+
+        laps = [mk_lap(1, 95.0, "vary"), mk_lap(2, 92.0, "const"),
+                mk_lap(3, 90.0, "vary"), mk_lap(4, 98.0, "vary")]
+        panel = _TP()
+        panel.resize(520, 380)
+        panel.show()
+        app.processEvents()
+        panel.cmb_mode.blockSignals(True)
+        panel.cmb_mode.setCurrentText("多圈叠加")
+        panel.cmb_mode.blockSignals(False)
+        panel._sess = _NS(static=_NS(track="__selftest__",
+                                     trackConfiguration=""))
+        panel._laps = laps
+        panel._build_axes()
+        for l in laps:
+            xs = np.asarray([f.x for f in l.frames])
+            zs = np.asarray([f.z for f in l.frames])
+            panel._pi.plot(xs, zs)
+        vb = panel._pi.getViewBox()
+        vb.setAspectLocked(True)
+        vb.autoRange()
+        panel._prepare_hover()
+        app.processEvents()
+        disp = panel._hover_display
+        assert len(disp) == 3, f"多圈悬停应显示最快三圈，实得 {len(disp)}"
+        assert [h["lap"].index for h in disp] == [3, 2, 1], (
+            f"应按圈速取最快三圈: {[h['lap'].index for h in disp]}")
+        txt = panel._hover_text(0.5)
+        for kw in ("速度", "油门", "刹车", "差距", "ERS 挡位"):
+            assert kw in txt, f"悬停文本缺 {kw}: {txt}"
+        rows = txt.split("<br>")
+        assert len(rows) == 3, f"多圈应 3 行: {txt}"
+        row2 = [r for r in rows if "第2圈" in r]
+        assert row2 and "ERS 挡位" not in row2[0], \
+            "ERS 整圈无变化时不该显示 ERS 挡位"
+        row1 = [r for r in rows if "第1圈" in r]
+        assert row1 and "ERS 挡位" in row1[0], "ERS 整圈有变化时应显示"
+        # 真实路径：轨迹点 → scene 坐标 → _on_hover → 提示标签显示
+        h0 = disp[0]
+        ii = n // 2
+        pos = vb.mapViewToScene(QPointF(float(h0["u"][ii]),
+                                        float(h0["v"][ii])))
+        panel._on_hover(pos)
+        assert panel._hover_lbl.isVisible() and \
+            "速度" in panel._hover_lbl.text(), "悬停提示未显示"
+        # 单圈模式：只显示该圈、不显示差距
+        panel.cmb_mode.blockSignals(True)
+        panel.cmb_mode.setCurrentText("单圈")
+        panel.cmb_mode.blockSignals(False)
+        panel._prepare_hover()
+        t1 = panel._hover_text(0.5)
+        assert "速度" in t1 and "差距" not in t1, f"单圈悬停不该有差距: {t1}"
+        assert t1.count("第") == 1, f"单圈只应一行: {t1}"
+        panel.close()
+
+        # ---- 人工弯道：合并 + 编号 + 类型 + 存储 ----
+        m = 240
+        ang = np.linspace(0, 2 * math.pi, m, endpoint=False)
+        pts = np.zeros((m, 3))
+        pts[:, 0] = 150.0 + 100.0 * np.cos(ang)
+        pts[:, 2] = 60.0 * np.sin(ang)
+        line = _AI(track="__selftest__", layout="", path=_P("x"),
+                   version=7, points=pts, dist=np.zeros(m))
+        auto = detect_corners(line, extend_brake_zone=False)
+        merged = merge_manual_corners(line, auto, [(0.30, 0.60)])
+        mans = [c for c in merged if c.source == "manual"]
+        assert mans, "人工弯道未合并"
+        assert [c.index for c in merged] == list(range(1, len(merged) + 1)), \
+            "合并后弯号应为 1..N"
+        mc = mans[0]
+        assert 0.28 <= mc.ncp_start <= 0.32 and 0.58 <= mc.ncp_end <= 0.62, (
+            f"人工弯区间不对: {mc.ncp_start},{mc.ncp_end}")
+        assert mc.grade_name in GRADE_NAMES.values() and mc.radius_min > 0
+        assert mc.direction in ("L", "R")
+        assert not any(
+            c.source != "manual" and 0.30 - 1e-9 <= c.ncp_apex <= 0.60 + 1e-9
+            for c in merged), "人工区间内不应残留自动弯"
+        k = "__selftest_track__"
+        lay = "__selftest_layout__"
+        assert save_manual_range(k, lay, 0.31, 0.55), "保存人工弯道失败"
+        assert save_manual_range(k, lay, 0.55, 0.55) is False, \
+            "太短区间不应保存"
+        rng = load_manual_ranges(k, lay)
+        assert rng == [(0.31, 0.55)], f"人工弯道读取不对: {rng}"
+        assert clear_manual_ranges(k, lay) == 1, "清除人工弯道失败"
+        assert load_manual_ranges(k, lay) == []
+        return ("(悬停 最快3圈/单圈/ERS常值隐藏/差距 + "
+                "人工弯道 合并/编号/类型/存储 OK)")
+    report("track_hover_calib", _track_hover_calib)
 
     # 4) 三个面板的点击放大
     def _focus() -> str:
@@ -1279,7 +2162,7 @@ def selftest() -> int:
         return f"(选中行底色≈{acc.name()}, 采样={got[0].name()})"
     report("selected_row_visible", _selected_row_visible)
 
-    # 20) 弯道识别（2026-12-06 新增；同日追加第二阶段检查）
+    # 20) 弯道识别（2026-12-06 新增；2026-12-19 删除补缓弯阶段）
     def _corners() -> str:
         """
         弯道识别必须可用，且在长赛道上是**向量化实现**、缓弯不能漏。
@@ -1288,14 +2171,10 @@ def selftest() -> int:
         ① `_median_filter` 原来写成逐点 Python 循环，短赛道（monza 3750 点）
            67 ms 看着还行，长赛道直接爆炸 —— shuto（东京首都高，22.5 万点）
            实测 **8.5 秒**，接界面就是卡死。向量化后 83 ms（快 100 倍）。
-        ② 第一阶段第一句是 `k > 1/300` 的**硬阈值取连续段**，
-           **半径全程大于 300 m 的长缓弯在第一步就被整体丢弃**，
-           后面判据碰不到它。纽北实测因此漏了 14 个弯
-           （弧长 13759 m 那处 ∫κds 达 **155°**、长 1703 m）。
-           已加第二阶段补上（判据换成积分转角，见 corners.py）。
+        ② 2026-12-19 已按用户要求**删除「第二阶段补缓弯」**（及赛道级开关）：
+           半径全程大于 300 m 的长缓弯不再自动补，改由地图人工弯道标定补充。
 
-        判据：短赛道弯数合理 + 长赛道耗时不能是秒级 +
-              **纽北这类高速缓弯必须补得到**（只有第二阶段才有的特征）。
+        判据：短赛道弯数合理 + 长赛道耗时不能是秒级。
         只查"能导入"是查不出这些的（旧实现也能导入、也能算）。
         """
         import time as _t
@@ -1332,11 +2211,12 @@ def selftest() -> int:
         line = load_ai_line("monza", "")
         if line is None:
             return "(无AC数据，仅查接口)"
+        fill = ""
         t0 = _t.perf_counter()
         cs = detect_corners(line)
         dt = (_t.perf_counter() - t0) * 1000
 
-        # monza 必须落在合理区间（第一阶段 11 个，加缓弯后 14 个）
+        # monza 必须落在合理区间（11 个）
         assert 10 <= len(cs) <= 18, f"monza 识别出 {len(cs)} 个弯，超出合理区间"
         # 结构：升序、互不重叠、ncp 单调、半径有限
         prev_end = -1.0
@@ -1351,47 +2231,6 @@ def selftest() -> int:
         cs2 = detect_corners(line)
         assert [c.as_dict() for c in cs] == [c.as_dict() for c in cs2], "结果不确定"
 
-        # 第二阶段必须真的生效：纽北的高速缓弯是它独有的特征
-        #
-        # ⚠ 第二阶段**默认关闭**（赛道级开关，用户 2026-12-06 定）：
-        # 勒芒的长直道缓弧几何上与纽北的真缓弯无法区分，必须由用户按赛道
-        # 决定（见 core/corners.py 的 SWEEPERS_DEFAULT 说明）。
-        # 所以这里用**显式传参**验证能力存在，而不是验证"默认就开"。
-        nord = load_ai_line("ks_nordschleife", "endurance")
-        fill = ""
-        if nord is not None:
-            n_no = detect_corners(nord, fill_sweepers=False)
-            n_yes = detect_corners(nord, fill_sweepers=True)
-            sw = [c for c in n_yes if c.is_sweeper]
-            assert len(sw) >= 10, (
-                f"纽北只补了 {len(sw)} 个缓弯 —— 第二阶段没生效？"
-                f"（实测应 14 个，含 ∫κds 155° 的长复合弯）")
-            assert len(n_yes) > len(n_no), "第二阶段没有增加任何弯"
-            # 补进来的必须是"转角显著"的，不是直道噪声
-            for c in sw:
-                assert c.turn_deg >= 15.0, (
-                    f"补入的 T{c.index} 转角仅 {c.turn_deg:.1f}°，像直道噪声")
-            # 默认（None）必须等于关闭 —— 开关默认值不能变
-            n_def = detect_corners(nord)
-            from core.corners import SWEEPERS_DEFAULT, sweepers_enabled_for
-            if not SWEEPERS_DEFAULT and not sweepers_enabled_for(
-                    "ks_nordschleife", "endurance"):
-                assert len(n_def) == len(n_no), (
-                    "第二阶段默认应为关闭（需赛道级开关开启），但默认路径补了弯")
-            fill = (f", 纽北 一阶段{len(n_no)}→开启后{len(n_yes)}"
-                    f"（补{len(sw)}，默认{len(n_def)}）")
-
-        # 赛道级开关接口必须齐全（UI 的「补缓弯」勾选框依赖它）
-        from core.corners import (UI_KEY_SWEEPERS, sweeper_key,
-                                  sweepers_enabled_for)
-        assert isinstance(SWEEPERS_DEFAULT, bool), "SWEEPERS_DEFAULT 应为布尔"
-        assert SWEEPERS_DEFAULT is False, "缓弯开关默认必须关闭"
-        assert sweeper_key("ks_nordschleife", "layout_gp_a") == \
-            "ks_nordschleife:gp_a", "sweeper_key 没有去掉 layout_ 前缀"
-        assert sweeper_key("monza", "") == "monza", "track-only 键格式错误"
-        assert callable(sweepers_enabled_for), "缺少 sweepers_enabled_for"
-        assert UI_KEY_SWEEPERS == "corners_sweepers", "偏好键名被改了"
-
         # 弯内 W 形分界必须能拆开（2026-12-07 用户指出连续同向弯被并成一个）
         #
         # ⚠ 判据要卡「有拆但不过度」两端：
@@ -1404,8 +2243,8 @@ def selftest() -> int:
         #   铃鹿 14→17、巴塞罗那 14→15、拉斯维加斯 12→13
         las = load_ai_line("lasvegas23", "")
         if las is not None:
-            n_no = detect_corners(las, inner_split=False, fill_sweepers=False)
-            n_yes = detect_corners(las, fill_sweepers=False)
+            n_no = detect_corners(las, inner_split=False)
+            n_yes = detect_corners(las)
             assert len(n_yes) > len(n_no), (
                 f"拉斯维加斯拆分没生效（{len(n_no)}→{len(n_yes)}）—— "
                 f"连续同向弯仍被并成一个")
@@ -1423,11 +2262,11 @@ def selftest() -> int:
             _ln = load_ai_line(_tk, _tl)
             if _ln is None:
                 continue
-            _base = detect_corners(_ln, inner_split=False, fill_sweepers=False)
+            _base = detect_corners(_ln, inner_split=False)
             _base_spans = {(round(c.ncp_start, 4), round(c.ncp_end, 4))
                            for c in _base}
             _s, _k, _ = _cprof(_ln)
-            for _c in detect_corners(_ln, fill_sweepers=False):
+            for _c in detect_corners(_ln):
                 if (round(_c.ncp_start, 4), round(_c.ncp_end, 4)) in _base_spans:
                     continue          # 阶段一原有段，不归拆分管
                 _turn = float(_np.degrees(_np.trapezoid(
@@ -1439,20 +2278,19 @@ def selftest() -> int:
         # monza T3/T4 必须保持合并（用户 2026-12-06 确认是同一个长缓弯）
         mon = load_ai_line("monza", "")
         if mon is not None:
-            nm = detect_corners(mon, fill_sweepers=False)
+            nm = detect_corners(mon)
             assert len(nm) == 11, (
                 f"monza 应保持 11 个弯（T3/T4 已确认为同一个长缓弯），"
                 f"实际 {len(nm)} —— 拆分判据把 T3/T4 拆开了？")
-            assert len(detect_corners(mon, inner_split=False,
-                                      fill_sweepers=False)) == 11, \
+            assert len(detect_corners(mon, inner_split=False)) == 11, \
                 "关闭拆分时 monza 也应是 11 个"
 
-        # 弯编号必须 1..N 连续（踩过：只在"有缓弯补充"时才重编号，
-        # 导致"有拆分但无缓弯"的赛道出现一堆 T0）
+        # 弯编号必须 1..N 连续（踩过：原来只在某个分支里重编号，
+        # 导致"有拆分但没走那个分支"的赛道出现一堆 T0）
         for _ln, _lb in ((las, "lasvegas23"), (mon, "monza")):
             if _ln is None:
                 continue
-            _cs = detect_corners(_ln, fill_sweepers=False)
+            _cs = detect_corners(_ln)
             assert [c.index for c in _cs] == list(range(1, len(_cs) + 1)), (
                 f"{_lb} 的弯编号不是 1..N 连续")
 
@@ -1460,9 +2298,9 @@ def selftest() -> int:
         #
         # ⚠ 判据必须是 **== 0**，不能写成 `<= 3`
         # ------------------------------------
-        # 踩过：先写成 `ny <= 3`，然后实测"把第二阶段的长度上限去掉"，
-        # yatabe 会变成 1 个弯（转角 375°、长 5177 m 的整条闭合环）——
-        # 1 <= 3 通过 → **判据完全失效**，退化查不出来。
+        # 踩过：先写成 `ny <= 3`，结果 yatabe 被识别成 1 个弯
+        # （转角 375°、长 5177 m 的整条闭合环）—— 判据完全失效。
+        # 所以必须卡死 0。
         # yatabe 几何上**没有任何弯**（最急 R=267 m 但只有 0.5% 的帧，
         # 且片段都短于 30 m），所以正确答案就是 0，必须卡死 0。
         yat = load_ai_line("yatabe", "")
@@ -1471,7 +2309,7 @@ def selftest() -> int:
             assert ny == 0, (
                 f"yatabe 识别出 {ny} 个弯 —— 应为 0。"
                 f"若为 1，多半是把整条闭合环（5177 m / ∫κds 375°）当成了一个弯，"
-                f"说明第二阶段丢了长度上限（见 corners.py）")
+                f"见 corners.py 的弯段长度上限")
 
         # 长赛道性能：这是本项要拦的第二类东西
         tall = load_ai_line("shuto_revival_project_beta_ptb",

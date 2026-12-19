@@ -20,7 +20,7 @@ import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QHBoxLayout, QLabel,
-                               QVBoxLayout, QWidget)
+                               QPushButton, QVBoxLayout, QWidget)
 
 from core.session import Lap, Session, fmt_laptime
 from .common import quantize_colors
@@ -33,6 +33,49 @@ from .theme import C, LAP_COLORS
 # 差异模式的颜色：偏离越小越冷，越大越热
 DIFF_COLORS = ["#4fc3f7", "#66bb6a", "#ffca28", "#ff9800", "#ef5350"]
 DIFF_LEVELS = [0.5, 1.5, 3.0, 6.0]      # 米，分档阈值
+
+
+# ------------------------------------------------------------ 悬停数据字段
+# 2026-12-19 用户要求：鼠标触到轨迹时显示该时刻的速度/踏板/ERS 挡位/差距，
+# **显示的数据类型以后可能会改** → 统一收在这张表里：
+#   (id, fn(h, progress, ctx) -> str | None)；返回 None = 该圈不显示这一项。
+# 以后要加字段（如油门、刹车、转速、G），在这里加一个函数 + 表项即可。
+def _hover_speed(h, p, ctx):
+    return f"速度 {float(np.interp(p, h['rp'], h['kmh'])):.0f} km/h"
+
+
+def _hover_pedals(h, p, ctx):
+    gas = float(np.interp(p, h["rp"], h["gas"])) * 100.0
+    brk = float(np.interp(p, h["rp"], h["brake"])) * 100.0
+    return f"油门 {gas:.0f}% · 刹车 {brk:.0f}%"
+
+
+def _hover_ers(h, p, ctx):
+    # ERS 挡位：整圈内有改变才显示（2026-12-19 用户要求）
+    if not h.get("ers_varies"):
+        return None
+    v = float(np.interp(p, h["rp"], h["ers"]))
+    return f"ERS 挡位 {v:.0f}"
+
+
+def _hover_gap(h, p, ctx):
+    # 差距：只在多轨迹时显示（相对最快圈，同一进度的时间差）
+    if not ctx.get("multi"):
+        return None
+    best = ctx.get("best")
+    if best is None or h is best:
+        return "差距 0.000 s"
+    tb = float(np.interp(p, best["rp"], best["t"]))
+    tl = float(np.interp(p, h["rp"], h["t"]))
+    return f"差距 {tl - tb:+.3f} s"
+
+
+HOVER_FIELDS = [
+    ("speed", _hover_speed),
+    ("pedals", _hover_pedals),
+    ("ers", _hover_ers),
+    ("gap", _hover_gap),
+]
 
 
 class TrackPanel(QWidget):
@@ -91,26 +134,19 @@ class TrackPanel(QWidget):
         self.chk_corners.toggled.connect(self._on_mode)
         bar.addWidget(self.chk_corners)
 
-        # 弯道标定：是否补「大半径缓弯」（第二阶段，**赛道级开关，默认关**）
-        #
-        # 为什么做成勾选框而不是默认开
-        # --------------------------
-        # 第二阶段的几何判据无法区分"真正的高速缓弯"和"大半径直道微弯"：
-        # 纽北 T5（用户确认是弯）R=340 m/长433 m/转角35.4°，
-        # 勒芒 T1（**用户确认是直道**）R=309 m/长571 m/转角25.3° ——
-        # 数值区间完全重叠。所以要不要把某条赛道的大半径弧算作弯，
-        # 是领域判断，交给用户按赛道决定（见 core/corners.py 的说明）。
-        # 当前赛道勾上就存进 records/ui_state.json 的 corners_sweepers 列表。
-        self.chk_sweepers = QCheckBox("补缓弯")
-        self.chk_sweepers.setObjectName("Dim")
-        self.chk_sweepers.setStyleSheet("")
-        self.chk_sweepers.setToolTip(
-            "补上「大半径（>300 m）但总转角显著」的缓弯。\n"
-            "适合纽北这类高速弯多的赛道。\n"
-            "注意：勒芒等赛道的长直道缓弧也会被算成弯 —— 所以按赛道手动开启。\n"
-            "勾选状态按赛道记住。")
-        self.chk_sweepers.toggled.connect(self._on_sweepers_toggled)
-        bar.addWidget(self.chk_sweepers)
+        # 人工弯道标定（2026-12-19）：地图上点选弯起点/终点 → 加人工弯道
+        self.btn_calib = QPushButton("标定弯道")
+        self.btn_calib.setCheckable(True)
+        self.btn_calib.setToolTip(
+            "人工弯道标定：在轨迹上依次点击「弯起点」「弯终点」，\n"
+            "自动按 AI 线算出弯号与弯道类型（发夹/慢速/中速/高速/缓弯）。\n"
+            "再点一次本按钮取消；标定期间单击地图不会触发全屏。")
+        self.btn_calib.toggled.connect(self._on_calib_toggled)
+        bar.addWidget(self.btn_calib)
+        self.btn_calib_clear = QPushButton("清除人工弯道")
+        self.btn_calib_clear.setToolTip("清除当前赛道的全部人工弯道")
+        self.btn_calib_clear.clicked.connect(self._clear_manual_corners)
+        bar.addWidget(self.btn_calib_clear)
 
         self.lbl_legend = QLabel("")
         self.lbl_legend.setTextFormat(Qt.RichText)
@@ -145,6 +181,25 @@ class TrackPanel(QWidget):
         self._use_map = True         # 是否启用地图底图
         self._corners_cache = None   # (Session, list[Corner]) 弯道识别缓存
         self._ai = None              # AILine，高精度矢量中心线
+        # 悬停提示（2026-12-19）：触到轨迹显示该进度处的数据
+        self._hover_lbl = QLabel(self)
+        self._hover_lbl.setObjectName("TrackHover")
+        self._hover_lbl.setTextFormat(Qt.RichText)
+        self._hover_lbl.setStyleSheet(
+            "QLabel#TrackHover { background: rgba(24,24,28,235); color: #f2f2f7;"
+            " border: 1px solid rgba(130,130,140,220); border-radius: 6px;"
+            " padding: 6px 8px; }")
+        self._hover_lbl.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self._hover_lbl.hide()
+        self._hover_all: list[dict] = []     # 所有显示圈：找最近点 + 进度
+        self._hover_display: list[dict] = []  # 悬停显示数据的圈（单圈=该圈；多圈=最快≤3）
+        self._hover_best = None
+        self._hover_multi = False
+        # 人工弯道标定状态
+        self._calib = False
+        self._calib_ncp: list[float] = []
+        self._calib_items: list = []
+        self.on_corners_changed = None      # 人工弯道变更后的回调（主窗口刷新弯道表）
         self.draw(None, [])
 
     def restyle(self) -> None:
@@ -172,47 +227,6 @@ class TrackPanel(QWidget):
         if self._sess is not None:
             self.draw(self._sess, self._laps)
 
-    # -------------------------------------------------- 缓弯开关（赛道级）
-    def _sweeper_key(self) -> str:
-        """当前会话的赛道键 `track:layout`；无会话时返回空串。"""
-        from core.corners import sweeper_key
-        st = getattr(self._sess, "static", None) if self._sess else None
-        if st is None:
-            return ""
-        return sweeper_key(st.track, st.trackConfiguration)
-
-    def sync_sweeper_check(self) -> None:
-        """
-        把「补缓弯」勾选框同步成**当前赛道**的已保存偏好。
-
-        必须在每次 draw 之前调 —— 切赛道时勾选状态要跟着换，
-        否则会把 A 赛道的偏好套到 B 赛道上。
-        """
-        from core.corners import sweepers_enabled_for
-        st = getattr(self._sess, "static", None) if self._sess else None
-        on = bool(st) and sweepers_enabled_for(st.track, st.trackConfiguration)
-        # 只在状态真的变化时写回，避免 setChecked 触发 toggled → 无限循环
-        if self.chk_sweepers.isChecked() != on:
-            self.chk_sweepers.blockSignals(True)
-            self.chk_sweepers.setChecked(on)
-            self.chk_sweepers.blockSignals(False)
-        self.chk_sweepers.setEnabled(bool(st))
-
-    def _on_sweepers_toggled(self, checked: bool) -> None:
-        """勾选/取消 → 写入该赛道的偏好，然后重绘。"""
-        from core.corners import UI_KEY_SWEEPERS
-        from core.records import load_ui_state, update_ui_state
-        key = self._sweeper_key()
-        if not key:
-            return
-        cur = load_ui_state().get(UI_KEY_SWEEPERS) or []
-        cur = [x for x in cur if isinstance(x, str) and x.strip().lower() != key]
-        if checked:
-            cur.append(key)
-        update_ui_state({UI_KEY_SWEEPERS: cur})
-        if self._sess is not None:
-            self.draw(self._sess, self._laps)
-
     # ------------------------------------------------------------ 坐标轴
     def _build_axes(self) -> None:
         self.glw.clear()
@@ -226,6 +240,8 @@ class TrackPanel(QWidget):
         # "Failed to disconnect ... from signal"。直接连就行 ——
         # 每次 `_build_axes` 用的是**新的 scene 对象**，不会重复连接。
         self.glw.scene().sigMouseClicked.connect(self._on_click)
+        # 悬停提示（2026-12-19）：每次重建 scene 都要重连
+        self.glw.scene().sigMouseMoved.connect(self._on_hover)
 
     def _on_click(self, ev) -> None:
         """
@@ -235,6 +251,13 @@ class TrackPanel(QWidget):
         直接 `getattr(ev, "double", False)` 拿到的是绑定方法、永远为真，
         会把所有点击当双击丢掉 —— 见 HANDOVER 6.31①。
         """
+        # 人工弯道标定模式：单击 = 选点（不切全屏）
+        if self._calib:
+            try:
+                self._calib_click(ev)
+            except Exception:
+                pass
+            return
         d = getattr(ev, "double", False)
         try:
             if (d() if callable(d) else d):
@@ -245,10 +268,306 @@ class TrackPanel(QWidget):
         if callable(cb):
             cb()
 
+    # ------------------------------------------------- 悬停提示（2026-12-19）
+    def _hide_hover(self) -> None:
+        lbl = getattr(self, "_hover_lbl", None)
+        if lbl is not None:
+            lbl.hide()
+
+    def _nearest_track_point(self, hx: float, hy: float, tol_px: float = 16.0):
+        """鼠标绘图坐标 → 最近轨迹点 (h, frame_idx, dist)；超出容差返回 None。"""
+        if not self._hover_all or self._pi is None:
+            return None
+        vb = self._pi.getViewBox()
+        vr = vb.viewRange()
+        w_w = max(1.0, float(vb.width()))
+        h_h = max(1.0, float(vb.height()))
+        pix = max((vr[0][1] - vr[0][0]) / w_w, (vr[1][1] - vr[1][0]) / h_h)
+        tol = max(pix * tol_px, 1e-9)
+        best = None
+        for h in self._hover_all:
+            d2 = (h["u"] - hx) ** 2 + (h["v"] - hy) ** 2
+            i = int(np.argmin(d2))
+            dd = float(d2[i])
+            if best is None or dd < best[0]:
+                best = (dd, h, i)
+        if best is None or best[0] > tol * tol:
+            return None
+        return best[1], best[2], float(best[0]) ** 0.5
+
+    def _on_hover(self, pos) -> None:
+        """鼠标移动：触到轨迹 → 显示该进度处速度/踏板/ERS 挡位/差距。"""
+        try:
+            if not self._hover_all or self._pi is None:
+                self._hide_hover()
+                return
+            vb = self._pi.getViewBox()
+            if not vb.sceneBoundingRect().contains(pos):
+                self._hide_hover()
+                return
+            mp = vb.mapSceneToView(pos)
+            hit = self._nearest_track_point(float(mp.x()), float(mp.y()), 16.0)
+            if hit is None:
+                self._hide_hover()
+                return
+            h, i, _dist = hit
+            p = float(h["rel"][i])
+            txt = self._hover_text(p)
+            if not txt:
+                self._hide_hover()
+                return
+            self._show_hover(txt, pos)
+        except Exception:
+            self._hide_hover()
+
+    def _hover_text(self, p: float) -> str:
+        """按进度 p 组装悬停文本（HTML）。字段表见模块级 HOVER_FIELDS。"""
+        rows = []
+        ctx = {"best": self._hover_best, "multi": self._hover_multi}
+        for h in self._hover_display:
+            lap = h["lap"]
+            parts = []
+            for _fid, fn in HOVER_FIELDS:
+                try:
+                    s = fn(h, p, ctx)
+                except Exception:
+                    s = None
+                if s:
+                    parts.append(s)
+            if not parts:
+                continue
+            col = h.get("color") or C["text"]
+            rows.append(f"<span style='color:{col}'>■</span> "
+                        f"<b>第{lap.index}圈</b> {fmt_laptime(lap.lap_time_s)}｜"
+                        + "　".join(parts))
+        return "<br>".join(rows)
+
+    def _show_hover(self, txt: str, scene_pos) -> None:
+        lbl = self._hover_lbl
+        lbl.setText(txt)
+        lbl.adjustSize()
+        try:
+            pt = self.glw.mapFromScene(scene_pos)
+            pt = self.glw.mapTo(self, pt)
+            x = pt.x() + 18
+            y = pt.y() + 16
+        except Exception:
+            x, y = 24, 24
+        x = max(6, min(x, self.width() - lbl.width() - 6))
+        y = max(6, min(y, self.height() - lbl.height() - 6))
+        lbl.move(x, y)
+        lbl.show()
+        lbl.raise_()
+
+    def _prepare_hover(self) -> None:
+        """
+        为鼠标悬停准备数据（2026-12-19）。
+
+        - `_hover_all`：**所有显示圈**的绘图坐标 + 进度（用于找最近点）；
+        - `_hover_display`：悬停显示数据的圈 —— 单圈模式 = 该圈；
+          多圈叠加/差异 = 按圈速升序取**最快三圈**；
+        - 每圈按 `rel`（本圈展开进度）存 t/kmh/gas/brake/ersPowerLevel；
+          `ers_varies` 标记整圈 ERS 挡位是否有变化（无变化就不显示）。
+        """
+        self._hover_all = []
+        self._hover_display = []
+        self._hover_best = None
+        self._hover_multi = False
+        laps = list(self._laps or [])
+        if not laps or self._sess is None:
+            return
+        mode = self.cmb_mode.currentText()
+        multi = mode != "单圈"
+        order = {id(l): k for k, l in enumerate(laps)}
+        if multi:
+            cands = [l for l in laps if len(l.frames) >= 5]
+            show = sorted(cands, key=lambda l: l.lap_time_s)[:3]
+        else:
+            show = [laps[0]]
+        show_ids = {id(l) for l in show}
+
+        def build(lap, with_data: bool):
+            fs = lap.frames
+            if len(fs) < 5:
+                return None
+            x = np.asarray([f.x for f in fs], dtype=float)
+            z = np.asarray([f.z for f in fs], dtype=float)
+            u, v, _ = self._to_plot(x, z)
+            ncp = np.asarray([f.ncp for f in fs], dtype=float)
+            base = 0.0
+            prev = ncp[0]
+            unr = []
+            for val in ncp:
+                if val < prev - 0.5:
+                    base += 1.0
+                unr.append(base + val)
+                prev = val
+            rel = np.asarray(unr, dtype=float) - unr[0]
+            h = {"lap": lap, "u": u, "v": v, "rel": rel, "ncp": ncp}
+            if with_data:
+                keep = np.concatenate(([True], np.diff(rel) > 1e-9))
+                rp = rel[keep]
+                t0 = float(fs[0].t)
+
+                def col(key):
+                    return np.asarray([float(getattr(f, key, 0.0) or 0.0)
+                                       for f in fs], dtype=float)[keep]
+
+                h["rp"] = rp
+                h["t"] = (np.asarray([f.t for f in fs], dtype=float)[keep]
+                          - t0)
+                h["kmh"] = col("kmh")
+                h["gas"] = col("gas")
+                h["brake"] = col("brake")
+                h["ers"] = col("ersPowerLevel")
+                h["ers_varies"] = bool(
+                    h["ers"].size > 1 and float(np.ptp(h["ers"])) > 1e-9)
+                k0 = order.get(id(lap), 0)
+                h["color"] = LAP_COLORS[k0 % len(LAP_COLORS)]
+            return h
+
+        for lap in laps:
+            h = build(lap, id(lap) in show_ids)
+            if h is not None:
+                self._hover_all.append(h)
+        disp = [h for h in self._hover_all if id(h["lap"]) in show_ids]
+        disp.sort(key=lambda h: h["lap"].lap_time_s)
+        self._hover_display = disp
+        self._hover_best = disp[0] if disp else None
+        self._hover_multi = bool(multi)
+
+    # ------------------------------------------------- 人工弯道标定（2026-12-19）
+    def _on_calib_toggled(self, checked: bool) -> None:
+        self._calib = bool(checked)
+        self._calib_ncp = []
+        self._clear_calib_marks()
+        if self._calib:
+            self._info.setText(
+                "人工弯道标定：在轨迹上依次点击「弯起点」「弯终点」；"
+                "再点一次「标定弯道」取消")
+            self._hide_hover()
+        elif self._sess is not None:
+            self.draw(self._sess, self._laps)
+
+    def _clear_calib_marks(self) -> None:
+        for it in getattr(self, "_calib_items", []):
+            try:
+                self._pi.removeItem(it)
+            except Exception:
+                pass
+        self._calib_items = []
+
+    def _mark_calib(self, u: float, v: float, label: str) -> None:
+        if self._pi is None:
+            return
+        sp = pg.ScatterPlotItem(x=[float(u)], y=[float(v)], size=11,
+                                symbol="t", brush=_brush("#ffd60a"))
+        sp.setZValue(31)
+        self._pi.addItem(sp)
+        txt = pg.TextItem(label, color="#ffd60a", anchor=(0.5, 1.5))
+        txt.setPos(float(u), float(v))
+        txt.setZValue(32)
+        self._pi.addItem(txt)
+        self._calib_items.extend([sp, txt])
+
+    def _calib_click(self, ev) -> None:
+        """标定点击：第 1 次存弯起点、第 2 次存弯终点 → 保存重画。"""
+        if self._sess is None or self._pi is None:
+            return
+        try:
+            sc = ev.scenePos()
+            mp = self._pi.getViewBox().mapSceneToView(sc)
+        except Exception:
+            return
+        hit = self._nearest_track_point(float(mp.x()), float(mp.y()), 26.0)
+        if hit is None:
+            self._info.setText("人工弯道标定：请点在轨迹上（靠近轨迹线）")
+            return
+        h, i, _ = hit
+        ncp = float(h["ncp"][i])
+        if not self._calib_ncp:
+            self._calib_ncp = [ncp]
+            self._mark_calib(h["u"][i], h["v"][i], "起点")
+            self._info.setText(
+                f"人工弯道标定：起点 ncp {ncp * 100:.1f}% 已选，请点击弯终点")
+            return
+        a, b = sorted((self._calib_ncp[0], ncp))
+        if b - a < 0.002:
+            self._calib_ncp = []
+            self._clear_calib_marks()
+            self._info.setText("人工弯道标定：起终点太近/相同，请重新点击起点")
+            return
+        st = self._sess.static
+        try:
+            from core.corners import save_manual_range
+            ok = save_manual_range(st.track,
+                                   getattr(st, "trackConfiguration", "") or "",
+                                   a, b)
+        except Exception:
+            ok = False
+        self._calib_ncp = []
+        self._clear_calib_marks()
+        self._calib = False
+        if self.btn_calib.isChecked():
+            self.btn_calib.blockSignals(True)
+            self.btn_calib.setChecked(False)
+            self.btn_calib.blockSignals(False)
+        if not ok:
+            self._info.setText("人工弯道标定：保存失败（区间无效或写盘失败）")
+            return
+        self._corners_cache = None
+        self.draw(self._sess, self._laps)
+        cb = getattr(self, "on_corners_changed", None)
+        if callable(cb):
+            try:
+                cb(self._sess)
+            except Exception:
+                pass
+        self._info.setText(self._manual_result_text(a, b))
+
+    def _manual_result_text(self, a: float, b: float) -> str:
+        msg = f"已添加人工弯道：ncp {a * 100:.1f}% → {b * 100:.1f}%"
+        cached = getattr(self, "_corners_cache", None)
+        if cached is not None and cached[0] is self._sess:
+            for c in cached[1]:
+                if (getattr(c, "source", "") == "manual"
+                        and abs(c.ncp_start - a) < 0.01
+                        and abs(c.ncp_end - b) < 0.01):
+                    msg += (f"  → T{c.index} · {c.grade_name} · "
+                            f"R{c.radius_min:.0f}m · {c.direction}")
+                    break
+        return msg
+
+    def _clear_manual_corners(self) -> None:
+        if self._sess is None:
+            return
+        st = self._sess.static
+        try:
+            from core.corners import clear_manual_ranges
+            n = clear_manual_ranges(st.track,
+                                    getattr(st, "trackConfiguration", "") or "")
+        except Exception:
+            n = 0
+        if n <= 0:
+            self._info.setText("当前赛道没有人工弯道")
+            return
+        self._corners_cache = None
+        self.draw(self._sess, self._laps)
+        cb = getattr(self, "on_corners_changed", None)
+        if callable(cb):
+            try:
+                cb(self._sess)
+            except Exception:
+                pass
+        self._info.setText(f"已清除 {n} 个本赛道人工弯道")
+
     def draw(self, sess: Session | None, laps: list[Lap]) -> None:
         self._sess = sess
         self._laps = laps
-        self.sync_sweeper_check()
+        self._hide_hover()
+        self._hover_all = []
+        self._hover_display = []
+        self._hover_best = None
         self._build_axes()
         if not sess or not laps:
             _empty_hint(self)
@@ -276,6 +595,8 @@ class TrackPanel(QWidget):
         # 弯道标定叠加（2026-12-08）：画在最上层，一眼看出每个弯的分级。
         # 放在最后画 —— 它要比轨迹更显眼，否则会被散点盖住。
         self._draw_corners()
+        # 悬停数据（2026-12-19）：画完再准备，鼠标一动即可查
+        self._prepare_hover()
 
     def _load_map(self, sess: Session) -> None:
         """加载并缓存当前赛道的地图底图（多候选时按 AI 线/轨迹择优）。"""

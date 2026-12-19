@@ -2,6 +2,35 @@
 
 Assetto Corsa 共享内存遥测的离线分析与可视化工具。
 
+## 安装 Windows 版（推荐）
+
+从 [Releases](https://github.com/aaz111/ac-telemetry-app/releases) 下载最新安装包
+`AC-Telemetry-Setup-v<版本>-win64.exe`，双击按向导安装：
+
+- **按用户安装**（无需管理员权限），默认目录
+  `%LOCALAPPDATA%\Programs\AC-Telemetry`
+- 自动创建桌面 / 开始菜单快捷方式和卸载入口（设置 → 应用里也能卸载）
+- 程序把 `data/` `records/` 写在自己的 exe 同级目录 —— 所以不要装到
+  `Program Files`（那里运行期不可写）
+- 卸载只删程序文件，`data/ records/` 里的用户数据保留
+- 安装包没有代码签名证书：首次运行 Windows SmartScreen 提示时点
+  「更多信息 → 仍要运行」即可
+- 也可用便携 zip：解压 `AC-Telemetry-v<版本>-win64.zip` 后直接运行 exe
+
+### 应用内更新
+
+设置页（右上角「设置」）→「软件信息」→ **检查更新**：
+
+- 从 GitHub Release 的 `latest.json`（失败则退回 GitHub Releases API）
+  查最新版本；有新版本显示版本号与更新说明
+- 「下载并安装」→ 进度条 → **SHA-256 + 大小校验** → 再次确认 →
+  程序退出、静默安装、自动重新启动
+- 校验失败会删掉下载文件并报错，不会安装
+- 启动后 4 秒静默检查一次，有新版本时提示一次；可在
+  设置 → 遥测选项 → 偏好设置 里关闭「启动时自动检查更新」
+- 源码运行（`python app.py`）不会自动安装；未提供 SHA-256 的版本
+  只显示「打开下载页」
+- 更新脚本与日志在 `%TEMP%\AC-Telemetry-Update\`
 
 ## 快速开始
 
@@ -53,6 +82,19 @@ export AC_ROOT=/path/to/assettocorsa    # Linux/Wine
 **深色 / 浅色两套主题**，右上角按钮三态循环切换（浅色 → 深色 → 跟随系统），
 选择会记住（存 `records/ui_state.json`）。
 数据文件下拉**最多显示 15 条**，超出用滚动。
+
+**设置页**（2026-12-19 新增）：右上角「设置」按钮打开（无边框窗口：按住顶部标题区拖动、
+拖四边/四角调整大小、Esc 或右上「关闭」退出），左侧三个分类：
+- **软件信息**：程序名 / 版本 / 仓库 / Python·PySide6·pyqtgraph·numpy 版本
+- **主题选项**：浅色 / 深色 / 跟随系统，三个按钮分开横向排列（点即生效并记住）
+- **遥测选项**：
+  - 显示的页签：可隐藏工具栏上的大分类（如隐藏「姿态」入口；至少留一个）
+  - 每个分类下的子图：可单独隐藏（如主曲线隐藏「电量」「ERS 档位 / 放电功率」、
+    轮胎 6 张图任意隐藏、G-G / 差值 / 姿态各子图；同分类至少留一张）
+  - 偏好：主曲线色块填充开关；X 轴默认模式（圈内时间 / 赛道进度）
+  - 所有设置项由 `ui/app_settings.py` 的表（TAB_ITEMS / SUBPLOT_ITEMS /
+    PREF_ITEMS / SECTIONS）定义 —— 新增或修改设置只改表（数据驱动），
+    存 `records/ui_state.json` 的 `settings` 键
 
 **回放模式**（读已保存的 json，不依赖游戏运行）：
 
@@ -114,9 +156,17 @@ export AC_ROOT=/path/to/assettocorsa    # Linux/Wine
        - **显示边界距离**：勾选后按「距最近边界的相对位置」给轨迹点着色
          （绿=居中、黄=贴边、红=压线）。赛道宽度实测 monza 14.0 m、
          spa 13.0 m、imola 12.0 m，抖动 σ≈0.3 m
-       - **补缓弯**：按赛道开启「大半径但总转角显著」的缓弯识别
-         （默认关，见下）
-       - **点击赛道图 → 全屏**（再点还原）
+       - **补缓弯已删除**（2026-12-19）：长缓弯改由下方「人工弯道标定」补充
+       - **鼠标悬停轨迹**（2026-12-19）：显示该进度处 速度 / 油门·刹车 /
+         ERS 挡位（整圈有变化才显示）/ 差距（多轨迹时相对最快圈同一进度的
+         时间差，多圈时最多显示最快三圈数据）；字段定义集中在
+         `ui/track_panel.py::HOVER_FIELDS`，以后改数据类型只动这张表
+       - **人工弯道标定**（2026-12-19）：工具栏「标定弯道」→ 在轨迹上依次点
+         弯起点、弯终点 → 按 AI 线几何自动算出弯号与弯道类型（发夹/慢速/
+         中速/高速/缓弯），存 `records/manual_corners.json`（按赛道）；
+         人工弯覆盖其弯心范围内的自动弯，弯道表/曲线底纹同步刷新；
+         「清除人工弯道」可清掉本赛道人工弯
+       - **点击赛道图 → 全屏**（再点还原；标定模式下单击不触发全屏）
      - **右栏下部 = 弯道表**（2026-12-08 新增）：
        弯号 / 半径 / 分级 / 方向 / 长度。**点某行 → 曲线与赛道图同时
        缩放到那个弯**，再点同一行两边一起还原。数据源 `core/corners.py`
@@ -158,6 +208,29 @@ export AC_ROOT=/path/to/assettocorsa    # Linux/Wine
 **实时模式**（直接读游戏共享内存）：
 
 - 「实时」页签，点「连接游戏」即开始采集
+- **「仪表模式」勾选框**（2026-12-18）：切换为 F1 风格实时仪表（第二视图，
+  原曲线保留）。连接后先显示 TRACK/CAR 的 loading 页再进主界面；未连接显示
+  Not Connected 页。主界面：时速/计时/与历史最快圈差距（+红 −绿）；
+  左蓝条单圈可用电量、右绿条电池电量；当前弯道/圈数/能量回收；
+  刹车比/ERS 挡位/引擎模式；挡位表+当前挡位+DRS+四轮胎温（白）/胎压（蓝）；
+  底部 mini sector 与 sector 条（颜色规则同回放）。
+  ⚠ AC 共享内存没有独立的「单圈可用电量」与「引擎模式」字段：
+  「单圈可用电量」= (车辆 data/ers.ini 的 MAX_KJ_PER_LAP − 共享内存
+  physics.kersCurrentKJ 本圈已用 kJ) / MAX_KJ_PER_LAP；读不到车辆配额时退回燃油百分比。
+  「引擎模式」用 engineBrake 近似。挡位表按车辆 drivetrain.ini 的 COUNT 显示
+  实际挡位数（读不到退回会话最高挡）。BB/RC/ERS/EB 变化时全屏显示对应
+  大数字约 1 秒。右侧第三格标签为 EB（engine brake，引擎制动档位）。
+- **仪表风格**：F1（参考仪表图）与 **GT**（GT.png 布局，配色图二）两种；
+  仪表模式右侧有「仪表」选项栏（名字+预览图），点击切换并同步悬浮窗。
+  GT 含 TURN/LAP/SPEED/RPM 条、四轮胎压/胎温、中央挡位、BB/EB/TC/ABS
+  （TC、ABS 显示档位：非零蓝底、为零红底；档位 = 共享内存 physics.tc /
+  abs 的滑移率限值按同车型观测值从低到高排序映射，0=关；观测值存
+  records/assists_levels.json）、底部 FASTEST LAP /
+  DIFF / PREDICTED LAP（预测圈速 = 最快圈 + DIFF），最底两栏仍为 mini
+  sector 与 sector 区；转速条与中央挡位格左右边距一致。
+- **仪表悬浮窗**：勾选「仪表模式」时自动打开一个置顶、无边框、锁定
+  359:239 比例、可调整大小的独立悬浮窗（按住拖动移动、拖边缘调大小、
+  右键或 Esc 关闭；关闭即取消勾选）
 - 顶部仪表：速度 / 挡位 / 转速 / 油门 / 刹车 / 电量 / 当前圈 / 最快圈
 - 三联实时曲线（最近 40 秒滑动窗口）：油门刹车、挡位速度、电量功率
 - 采样率可选 10/20/30/60 Hz，实测 30 Hz 无丢帧
@@ -193,6 +266,30 @@ python build_exe.py --release    # 公开发布：不带 data/、不复制 recor
 采用 **onedir** 而非 onefile：onefile 每次启动要把 PySide6 的 DLL 解压到临时目录，
 首启 5~10 秒；onedir 直接加载，秒开。
 
+### 构建安装包（Inno Setup 6）
+
+```bash
+winget install --id JRSoftware.InnoSetup --exact   # 首次：安装 Inno Setup 6
+python build_installer.py            # 先 build_exe.py --release，再编译安装包
+python build_installer.py --skip-exe # 复用 dist/AC遥测分析
+```
+
+产物（`dist/`）：
+
+| 文件 | 说明 |
+|---|---|
+| `AC-Telemetry-Setup-v<版本>-win64.exe` | 安装程序（按用户安装，约 45 MB） |
+| `AC-Telemetry-v<版本>-win64.zip` | 便携 zip（`build_exe.py --release` 产出） |
+| `latest.json` | 应用内更新元数据（version / url / sha256 / size / notes / published_at） |
+
+脚本先调用 `build_exe.py --release`（不带 data/、不复制 records/，zip 逐条扫描
+有 json 就删包报错），再把程序文件复制到 `build/installer_stage`（排除 data /
+records / exports / shots / probes，且 staging 不能有任何 json），最后由
+`ISCC.exe` 编译 `installer/ac-telemetry.iss`。中文安装界面语言包在
+`installer/ChineseSimplified.isl`。发布时把安装包、便携 zip、`latest.json`
+一起上传到 GitHub Release（tag `v<版本>` 与 `APP_VERSION` 一致，`latest.json`
+的 `url` 指向该 tag 的安装包）。
+
 ## 运行
 
 ```bash
@@ -210,7 +307,7 @@ python app.py --selftest
 
 会逐项检查核心能力是否就位（AI 中心线解析、弯道识别、主曲线页两栏布局、sector 色块、25 段 mini sector、
 主题切换、文件下拉限 15 行、界面状态持久化、实时首圈圈速、
-电量填充口径、快速扫描、三面板缩放、纵轴锁定等），
+电量填充口径、快速扫描、三面板缩放、纵轴锁定、应用内更新等），
 输出 `SELFTEST <名称> OK`。
 
 截图与验证参数（自检/排障用）：
@@ -247,8 +344,13 @@ python record_flag.py 420      # 后台记录 flag 全程变化（方格旗等�
 | `ui/attitude_panel.py` | 车身姿态（俯仰/侧倾/漂移角/四轮滑移率）+ `drift_angle()` |
 | `ui/track_panel.py` | 赛道俯视（单圈 / 多圈叠加 / 差异）+ 弯道叠加与定位 |
 | `ui/qt_plots.py` | 主曲线 / 轮胎 / G-G / 赛道俯视。主曲线含**弯道底纹**（`set_corners` / `set_corner_shade`）|
-| `ui/qt_live_panel.py` | 实时监控页 |
+| `ui/qt_live_panel.py` | 实时监控页（曲线视图 + 仪表模式切换）|
+| `ui/dash_panel.py` | 实时仪表视图（DashPanel，未连接/loading/主仪表三态）|
 | `ui/qt_mainwindow.py` | 主窗口 + 圈次列表 + Tab 容器 |
+| `ui/app_settings.py` | 数据驱动设置表 + 设置页（含「检查更新」入口）|
+| `ui/update_controller.py` | 应用内更新控制器（后台检查 / 下载 / 安装信号）|
+| `core/updater.py` | 版本比较、GitHub Release/latest.json 解析、下载校验、更新脚本生成 |
+| `build_installer.py` + `installer/ac-telemetry.iss` | Inno Setup 6 安装包构建与 `latest.json` 生成 |
 
 ## 实时接入说明
 
@@ -314,6 +416,8 @@ core/                    纯逻辑层，不依赖 GUI
   corners.py             弯道识别（曲率硬阈值 + 弯内拆分 + 补缓弯 + 刹车区延申）
                          + 弯速统计（入弯/最低/出弯，含跨圈对比）
   mini_sector.py         25 段 mini sector 计算
+  updater.py             应用内更新（检查 Release / 下载 SHA-256 校验 / 更新脚本）
+  app_info.py            程序名 / 版本号 / 仓库 URL / 安装器 AppId（唯一版本源）
 
 ui/                      PySide6 界面
   theme.py               深色配色
@@ -326,6 +430,8 @@ ui/                      PySide6 界面
   attitude_panel.py      车身姿态（俯仰/侧倾/漂移角/四轮滑移率）
   qt_live_panel.py       实时监控面板
   qt_mainwindow.py       主窗口
+  app_settings.py        设置页（主题 / 遥测选项 / 软件信息 / 检查更新）
+  update_controller.py   更新控制器（后台线程 + Qt 信号）
 ```
 
 ## 关键实现要点
@@ -394,6 +500,4 @@ ui/                      PySide6 界面
 - 实时页的「对比最快圈」在合成数据下两圈重合时看不出来，真实数据才有差异
 - `flag` 只实测过 NO_FLAG(0) / YELLOW(2) / CHECKERED(5) / PENALTY(6)，
   BLUE(1) / BLACK(3) / WHITE(4) 尚未在游戏中触发验证
-
-
 

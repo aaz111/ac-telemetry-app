@@ -118,6 +118,9 @@ class Physics:
     ersPowerLevel: int = 0
     ersHeatCharging: int = 0
     ersIsCharging: int = 0
+    # 本圈已用的 ERS 能量（kJ，AC 共享内存 physics+336）
+    # （2026-12-18 加：用于仪表「单圈可用电量」= MAX_KJ_PER_LAP - 本值）
+    kersCurrentKJ: float = 0.0
 
     brakeTemp: tuple[float, ...] = ()
     padLife: float = 0.0
@@ -307,6 +310,7 @@ def parse_physics(raw: bytes) -> Physics:
     p.ersPowerLevel = b.i(324)
     p.ersHeatCharging = b.i(328)
     p.ersIsCharging = b.i(332)
+    p.kersCurrentKJ = b.f(336)
 
     p.brakeTemp = b.fa(348, 4)
     p.padLife = b.f(364)

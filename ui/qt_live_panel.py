@@ -20,10 +20,12 @@ from pathlib import Path
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QFont
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QHBoxLayout, QLabel,
-                               QMessageBox, QPushButton, QVBoxLayout, QWidget)
+from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtGui import QFont, QIcon
+from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QFrame,
+                               QHBoxLayout, QLabel, QMessageBox, QPushButton,
+                               QScrollArea, QSizePolicy, QStackedWidget,
+                               QToolButton, QVBoxLayout, QWidget)
 
 from core.live import LiveError, LiveSession, game_running
 from core.records import get_record, load_records, session_key
@@ -33,6 +35,7 @@ from .qt_plots import (_PlotBox, _brush, _empty_hint, _hide_hint, _pen,
                        _set_left_label, _style_plot, apply_plot_theme,
                        refresh_pg_config)
 from .theme import C
+from .dash_panel import DashPanel
 
 DATA_DIR = data_dir()
 
@@ -85,18 +88,33 @@ class LivePanel(QWidget):
         super().__init__(parent)
         self.live: LiveSession | None = None
         self._paused = False
+        self._float = None          # 仪表悬浮窗（DashFloatWindow）
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(8, 6, 8, 6)
         lay.setSpacing(4)
 
         self._build_toolbar(lay)
-        self._build_stats(lay)
+
+        # 实时页两个视图（2026-12-18）：
+        #   0 = 曲线视图（原 stats 卡 + 三联曲线）
+        #   1 = 仪表模式（DashPanel，黑底 F1 HUD 风格）
+        self._view = QStackedWidget()
+        self._curve_page = QWidget()
+        cv = QVBoxLayout(self._curve_page)
+        cv.setContentsMargins(0, 0, 0, 0)
+        cv.setSpacing(4)
+        self._build_stats(cv)
 
         self.glw = pg.GraphicsLayoutWidget()
         apply_plot_theme(self.glw)
         self.glw.ci.layout.setVerticalSpacing(10)
-        lay.addWidget(self.glw, 1)
+        cv.addWidget(self.glw, 1)
+
+        self.dashboard = DashPanel()
+        self._view.addWidget(self._curve_page)
+        self._view.addWidget(self._build_dash_page())
+        lay.addWidget(self._view, 1)
 
         self._build_plot()
 
@@ -127,6 +145,14 @@ class LivePanel(QWidget):
         self.chk_compare = QCheckBox("对比最快圈")
         self.chk_compare.toggled.connect(self._on_compare)
         bar.addWidget(self.chk_compare)
+
+        # 仪表模式：第二视图（2026-12-18）
+        self.chk_dash = QCheckBox("仪表模式")
+        self.chk_dash.setToolTip(
+            "切换为实时仪表视图：时速/计时/差距、电量条、弯道/圈数/回收、\n"
+            "刹车比/ERS/引擎模式、挡位表、胎温胎压、mini sector 与 sector 条。")
+        self.chk_dash.toggled.connect(self._on_dash_mode)
+        bar.addWidget(self.chk_dash)
 
         lbl = QLabel("采样率")
         lbl.setObjectName("PlotHint")
@@ -204,7 +230,165 @@ class LivePanel(QWidget):
             except Exception:
                 pass
         apply_plot_theme(self.glw)
+        self.dashboard.update()
+        if self._float is not None:
+            try:
+                self._float.dash.update()
+            except Exception:
+                pass
         self.update()
+
+    # ------------------------------------------------------------ 视图切换
+    def _build_dash_page(self) -> QWidget:
+        """
+        仪表模式页：左 = 仪表（占满），右 = 仪表选项栏（名字 + 预览图）。
+
+        2026-12-18 用户要求：实时采集页仪表模式时右侧增加仪表选项栏，
+        展示仪表名字+预览图（目前 F1 / GT 两种风格）。
+        """
+        from .dash_panel import preview_pixmap
+        page = QWidget()
+        h = QHBoxLayout(page)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(6)
+        h.addWidget(self.dashboard, 1)
+        side = QFrame()
+        side.setObjectName("Card")
+        side.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        sl = QVBoxLayout(side)
+        sl.setContentsMargins(8, 8, 8, 8)
+        sl.setSpacing(8)
+        t = QLabel("仪表")
+        t.setObjectName("SectionTitle")
+        sl.addWidget(t)
+        self._dash_btns = {}
+        grp = QButtonGroup(side)
+        grp.setExclusive(True)
+        for style, name in (("f1", "F1 仪表"), ("gt", "GT 仪表")):
+            b = QToolButton(side)
+            b.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+            icon_w = 156
+            b.setIcon(QIcon(preview_pixmap(style, icon_w)))
+            b.setIconSize(QSize(icon_w, int(round(icon_w * 239 / 359))))
+            b.setText(name)
+            b.setCheckable(True)
+            b.setMinimumHeight(126)
+            b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+            b.setStyleSheet(
+                f"QToolButton {{ color: {C['text']}; background: transparent;"
+                f" border: 1px solid {C['border']}; border-radius: 8px;"
+                f" padding: 4px; font-size: 9pt; }}"
+                f"QToolButton:checked {{ border: 2px solid {C['accent']};"
+                f" background: {C['panel']}; }}")
+            b.clicked.connect(lambda _checked=False, s=style:
+                              self._on_instrument_change(s))
+            grp.addButton(b)
+            sl.addWidget(b)
+            self._dash_btns[style] = b
+        self._dash_btns["f1"].setChecked(True)
+        sl.addStretch(1)
+        # 宽度按内容真实最小需要来定：原先写死 176，而按钮+内边距的
+        # minhint 实测 181 → 右侧被裁 5px、预览图/文字显示不全
+        # （2026-12-18 用户实测「仪表选项栏被截断」）。
+        req_w = max(196, side.minimumSizeHint().width() + 4)
+        # 套一层滚动区：窗口较矮时选项栏可以上下滚动，不再被裁掉 GT 项
+        scroll = QScrollArea()
+        scroll.setObjectName("DashSelectorScroll")
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        scroll.setStyleSheet(
+            "QScrollArea { background: transparent; border: none; }")
+        scroll.setWidget(side)
+        # 给可能的竖向滚动条预留 16px，避免它挤压内容
+        scroll.setFixedWidth(req_w + 16)
+        h.addWidget(scroll, 0)
+        return page
+
+    def _on_instrument_change(self, style: str) -> None:
+        """选项栏点击：切换嵌入仪表和悬浮窗的仪表风格，并同步勾选状态。"""
+        style = style if style in ("f1", "gt") else "f1"
+        try:
+            self.dashboard.set_style(style)
+        except Exception:
+            pass
+        if self._float is not None:
+            try:
+                self._float.dash.set_style(style)
+                self._float.dash.update()
+            except Exception:
+                pass
+        for k, b in getattr(self, "_dash_btns", {}).items():
+            try:
+                b.setChecked(k == style)
+            except Exception:
+                pass
+
+    def _on_dash_mode(self, on: bool) -> None:
+        self._view.setCurrentIndex(1 if on else 0)
+        # 曲线区的空态提示层 `_empty` 是 LivePanel 的直接子控件（盖在
+        # _view 之上，底色不透明），切到仪表页时必须隐藏——否则它会盖住
+        # 仪表和右侧选项栏，看起来像"选项栏被截断/打开旧版"
+        # （2026-12-18 用户实测）。切回曲线视图且未连接时再恢复提示。
+        if on:
+            _hide_hint(self)
+        else:
+            lbl = getattr(self, "_empty", None)
+            connected = (self.live is not None
+                         and bool(getattr(self.live, "connected", False)))
+            if lbl is not None and not connected:
+                _empty_hint(self, "未连接 —— 点「连接游戏」开始采集",
+                            target=self.glw)
+        if on:
+            self._open_float_dash()
+        else:
+            self._close_float_dash()
+        if on and self.live is not None:
+            try:
+                self.dashboard.tick(self.live)
+            except Exception:
+                pass
+        self.dashboard.update()
+
+    def _open_float_dash(self) -> None:
+        """仪表模式：打开置顶、锁比例、可调大小的独立悬浮窗（2026-12-18）。"""
+        from .dash_panel import DashFloatWindow
+        if self._float is None:
+            fw = DashFloatWindow()
+            fw.on_closed = self._on_float_closed
+            self._float = fw
+        try:
+            self._float.dash.set_style(self.dashboard.style)
+        except Exception:
+            pass
+        self._float.show()
+        self._float.raise_()
+        self._float.activateWindow()
+        if self.live is not None:
+            try:
+                fd = self._float.dash
+                if self.dashboard.state == "main":
+                    fd.on_connected(self.live)
+                    fd.force_main()
+                    fd.tick(self.live)
+                elif self.dashboard.state == "loading":
+                    fd.on_connected(self.live)
+            except Exception:
+                pass
+
+    def _close_float_dash(self) -> None:
+        fw = self._float
+        self._float = None
+        if fw is not None:
+            fw.on_closed = None
+            fw.close()
+
+    def _on_float_closed(self) -> None:
+        """用户关掉悬浮窗 → 取消「仪表模式」勾选（回到曲线视图）。"""
+        self._float = None
+        if self.chk_dash.isChecked():
+            self.chk_dash.setChecked(False)
 
     # ------------------------------------------------------------ 曲线
     def _build_plot(self) -> None:
@@ -424,6 +608,13 @@ class LivePanel(QWidget):
         self._paused = False
         _hide_hint(self)
         self._timer.start()
+        # 仪表：先进入 loading 页（显示 TRACK/CAR），约 1.6s 后切主界面
+        try:
+            self.dashboard.on_connected(self.live)
+            if self._float is not None:
+                self._float.dash.on_connected(self.live)
+        except Exception:
+            pass
 
     def _disconnect(self) -> None:
         self._timer.stop()
@@ -435,6 +626,12 @@ class LivePanel(QWidget):
         self.var_hint.setText("")
         for it in self._cmp.values():
             it.setVisible(False)
+        try:
+            self.dashboard.on_disconnected()
+            if self._float is not None:
+                self._float.dash.on_disconnected()
+        except Exception:
+            pass
 
     # ------------------------------------------------------------ 刷新
     def _tick(self) -> None:
@@ -444,6 +641,13 @@ class LivePanel(QWidget):
                 self.btn_conn.setText("连接游戏")
                 self.btn_save.setEnabled(False)
                 self._timer.stop()
+                try:
+                    if self.dashboard.state != "off":
+                        self.dashboard.on_disconnected()
+                    if self._float is not None and self._float.dash.state != "off":
+                        self._float.dash.on_disconnected()
+                except Exception:
+                    pass
             return
 
         st = self.live.stats()
@@ -474,6 +678,12 @@ class LivePanel(QWidget):
                         f"已自动存档 {len(self.live.saved_laps)} 圈 → "
                         f"data/laps/{saved[-1].name}")
 
+        try:
+            self.dashboard.tick(self.live)
+            if self._float is not None:
+                self._float.dash.tick(self.live)
+        except Exception:
+            pass
         self._redraw()
 
     def _redraw(self) -> None:
@@ -627,6 +837,10 @@ class LivePanel(QWidget):
     def shutdown(self) -> None:
         """关窗口时务必停掉采样线程，否则进程会挂着。"""
         self._timer.stop()
+        try:
+            self._close_float_dash()
+        except Exception:
+            pass
         try:
             if self.live:
                 self.live.close()

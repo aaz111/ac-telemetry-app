@@ -273,11 +273,25 @@ def main() -> int:
 
 
 def _read_version() -> str:
-    """从 app.py 里读 __version__，避免版本号两处不一致。"""
+    """从 core/app_info.py 读 APP_VERSION（唯一版本源）。
+
+    2026-12-19 修：以前从 app.py 找 `__version__ = ...`，而 app.py 写的是
+    `__version__ = APP_VERSION`（引用而非字面量）→ 返回字符串 "APP_VERSION"，
+    发布 zip 被命名成 `AC-Telemetry-vAPP_VERSION-win64.zip`。现在直接导入常量。
+    """
     try:
-        for line in (ROOT / "app.py").read_text(encoding="utf-8").splitlines():
-            if line.startswith("__version__"):
-                return line.split("=", 1)[1].strip().strip('"\'')
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        from core.app_info import APP_VERSION
+        return str(APP_VERSION)
+    except Exception:
+        pass
+    try:
+        import re
+        txt = (ROOT / "core" / "app_info.py").read_text(encoding="utf-8")
+        m = re.search(r'APP_VERSION\s*=\s*["\']([^"\']+)["\']', txt)
+        if m:
+            return m.group(1)
     except OSError:
         pass
     return "0.0.0"

@@ -32,6 +32,11 @@ from .qt_plots import GGPanel, PlotPanel, TyrePanel
 from .theme import (C, MODE_DARK, MODE_LIGHT, MODE_NAMES, MODE_AUTO,
                     effective_light, get_mode, next_mode, set_mode)
 from .track_panel import TrackPanel
+from .app_settings import (SETTINGS_KEY, TAB_ITEMS, SettingsDialog,
+                           dialog_qss, hidden_subplots, load_settings,
+                           normalize_settings, save_settings,
+                           set_setting as _settings_set,
+                           visible_tabs as _visible_tab_keys)
 
 DATA_DIR = data_dir()
 EXPORT_DIR = app_root() / "exports"
@@ -760,6 +765,9 @@ class App(QMainWindow):
         # 主题决定 _qss() 的内容和各控件首次绘制用的色板；筛选决定
         # 首次 _scan_files() 后要恢复成哪条赛道/车辆。
         self._ui_state: dict = load_ui_state()
+        # 应用设置（设置页）：页签/子图显隐 + 偏好（2026-12-19）
+        self._settings = load_settings()
+        self._settings_dlg = None
         set_mode(self._ui_state.get("theme") or get_mode())
         # ⚠ 载入主题后必须**立刻刷 pyqtgraph 全局配置**：
         # `ui/qt_plots.py` 在 import 时就用当时的色板调过一次
@@ -776,7 +784,43 @@ class App(QMainWindow):
 
         self._build()
         self.setStyleSheet(_qss())
+        self._apply_settings(initial=True)
+        # 应用内更新（2026-12-19）：后台检查 GitHub Release / 下载 / 安装
+        self.update_ctrl = None
+        try:
+            from .update_controller import UpdateController
+            self.update_ctrl = UpdateController(self)
+            self.update_ctrl.update_found.connect(self._on_update_found)
+            import os as _os
+            prefs = self._settings.get("prefs") or {}
+            if (prefs.get("auto_update_check", True)
+                    and not _os.environ.get("DSH_NO_PREF")
+                    and not _os.environ.get("DSH_DISABLE_UPDATE_CHECK")):
+                QTimer.singleShot(4000, self._auto_check_update)
+        except Exception:
+            self.update_ctrl = None
         QTimer.singleShot(80, self._autoload)
+
+    # ------------------------------------------------------------ 应用内更新
+    def _auto_check_update(self) -> None:
+        """启动后静默检查一次（由「启动时自动检查更新」偏好控制）。"""
+        ctrl = getattr(self, "update_ctrl", None)
+        if ctrl is None or ctrl.state != "idle":
+            return
+        ctrl.check(manual=False)
+
+    def _on_update_found(self, info) -> None:
+        """自动检查发现新版本：提示一次，用户点「是」打开设置页更新。"""
+        from .app_settings import APP_VERSION
+        from PySide6.QtWidgets import QMessageBox
+        notes = f"\n\n{info.notes}" if getattr(info, "notes", "") else ""
+        r = QMessageBox.question(
+            self, "发现新版本",
+            f"发现新版本 v{info.version}（当前 v{APP_VERSION}）{notes}\n\n"
+            "是否打开设置页查看更新？",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+        if r == QMessageBox.Yes:
+            self._open_settings()
 
     # ------------------------------------------------------------ 主题
     @staticmethod
@@ -884,6 +928,14 @@ class App(QMainWindow):
             self._restore_legend()
 
         self.btn_theme.set_mode(get_mode())
+        # 设置页开着时一起换肤 + 同步三态按钮（2026-12-19）
+        dlg = getattr(self, "_settings_dlg", None)
+        if dlg is not None:
+            try:
+                dlg.setStyleSheet(_qss() + dialog_qss())
+                dlg.sync_theme()
+            except Exception:
+                pass
         if not getattr(self, "_suppress_state_write", False):
             self._ui_state = update_ui_state({"theme": get_mode()})
 
@@ -1157,6 +1209,14 @@ class App(QMainWindow):
             inner.addWidget(lbl)
             self._badges[key] = lbl
 
+        # 设置页入口（2026-12-19）：右上角「设置」按钮
+        self.btn_settings = QPushButton("设置")
+        self.btn_settings.setToolTip("打开设置页（软件信息 / 主题选项 / 遥测选项）")
+        self.btn_settings.setFixedHeight(28)
+        self.btn_settings.setCursor(Qt.PointingHandCursor)
+        self.btn_settings.clicked.connect(self._open_settings)
+        inner.addWidget(self.btn_settings)
+
         self.btn_theme = ThemeButton()
         self.btn_theme.clicked.connect(self._on_theme_clicked)
         inner.addWidget(self.btn_theme)
@@ -1297,8 +1357,9 @@ class App(QMainWindow):
 
         # 2026-12-08：**删除「赛道俯视」页签** —— 赛道图已并入主曲线页
         # 右栏（上下两部分：上=赛道图 / 下=弯道表），不需要再单独占一页。
-        self.nb = SegmentControl(["主曲线", "轮胎", "G-G", "差值", "姿态",
-                                  "● 实时"])
+        # 页签列表来自设置表（app_settings.TAB_ITEMS）—— 隐藏页签只影响
+        # 这里显示哪些，不改这里的顺序定义
+        self.nb = SegmentControl([lbl for _k, lbl in TAB_ITEMS])
         self.nb.setFixedWidth(520)
         bar.addWidget(self.nb)
 
@@ -1348,23 +1409,32 @@ class App(QMainWindow):
         right = self._build_track_side(self.track_side)
         # 点赛道图 → 全屏（占满整个页面区域，含左曲线位置）
         self.track_side.on_fullscreen_toggle = self._toggle_track_fullscreen
+        # 赛道图上人工标定弯道后 → 刷新弯道表/曲线底纹（2026-12-19）
+        self.track_side.on_corners_changed = self._on_manual_corners_changed
         # 曲线缩放到某段 ncp 时 → 赛道图跟着定位（mini sector 点击，2026-12-08）
         self.plots.on_zoom_to_ncp = self._on_plot_zoom_to_ncp
         self._plots_page = self._pair_plots_track(self.plots, right)
-        self.stack.addWidget(self._plots_page)
         self.tyres = TyrePanel()
-        self.stack.addWidget(self.tyres)
         self.gg = GGPanel()
-        self.stack.addWidget(self.gg)
         # 「赛道俯视」页签已删除（2026-12-08），不再有独立的 self.track
         self.delta = DeltaPanel()
-        self.stack.addWidget(self.delta)
         # 车身姿态页（2026-12-08 新增）：俯仰/侧倾/漂移角/四轮滑移率
         self.attitude = AttitudePanel()
-        self.stack.addWidget(self.attitude)
         self.live_panel = LivePanel()
-        self.stack.addWidget(self.live_panel)
-
+        # 页签注册表：key → 页面（顺序由 app_settings.TAB_ITEMS 决定）
+        self._tabs = {
+            "main": self._plots_page,
+            "tyres": self.tyres,
+            "gg": self.gg,
+            "delta": self.delta,
+            "attitude": self.attitude,
+            "live": self.live_panel,
+        }
+        for _k, _lbl in TAB_ITEMS:
+            _page = self._tabs.get(_k)
+            if _page is not None:
+                self.stack.addWidget(_page)
+        self._visible_tabs = [k for k, _ in TAB_ITEMS]
         self.nb.currentChanged.connect(self._on_tab_changed)
 
         return wrap
@@ -1588,13 +1658,27 @@ class App(QMainWindow):
         return [l for l in pool if l.valid and l.lap_time_s > 5]
 
     def _on_tab_changed(self, i: int) -> None:
-        """切换页签 → 显示对应页面。"""
-        self.stack.setCurrentIndex(max(0, min(i, self.stack.count() - 1)))
+        """切换页签 → 显示对应页面（可见页签下标 → 页面 key）。"""
+        keys = getattr(self, "_visible_tabs", None) or [k for k, _ in TAB_ITEMS]
+        if not keys:
+            keys = [k for k, _ in TAB_ITEMS]
+        i = max(0, min(int(i), len(keys) - 1))
+        page = getattr(self, "_tabs", {}).get(keys[i])
+        if page is not None:
+            self.stack.setCurrentWidget(page)
         # 实时页有自己的定时器逻辑，切过去要通知它
         try:
             self.live_panel.on_show()
         except Exception:
             pass
+
+    def _current_tab_key(self) -> str:
+        """当前页签的 key（tabs/xxx 里的 xxx）；无可见页签时返回 'main'。"""
+        keys = getattr(self, "_visible_tabs", None) or []
+        i = self.nb.currentIndex()
+        if 0 <= i < len(keys):
+            return keys[i]
+        return keys[0] if keys else "main"
 
     def _current_tab(self) -> int:
         """当前页签下标（兼容旧代码里 `self.nb.currentIndex()` 的用法）。"""
@@ -1602,6 +1686,128 @@ class App(QMainWindow):
 
     def _current_panel(self) -> QWidget:
         return self.stack.currentWidget()
+
+    # ------------------------------------------------------------ 设置（2026-12-19）
+    def get_settings(self) -> dict:
+        """当前设置（规范化后的副本）。"""
+        return normalize_settings(self._settings)
+
+    def set_setting(self, sid: str, value, persist: bool = True) -> bool:
+        """
+        修改一项设置并立即应用；sid 形如 'tabs/attitude'、'subplots/main.ers'、
+        'prefs/plot_fill'（见 ui/app_settings.py 的表定义）。
+        persist=True 时写进 records/ui_state.json 的 settings 键。
+        被拒绝（如：至少保留一个页签）返回 False。
+        """
+        try:
+            new = _settings_set(self._settings, sid, value)
+        except ValueError as e:
+            try:
+                self.lbl_hint.setText(str(e))
+            except Exception:
+                pass
+            return False
+        except KeyError:
+            return False
+        self._settings = new
+        if persist and not getattr(self, "_suppress_state_write", False):
+            self._settings = save_settings(self._settings)
+            try:
+                self._ui_state = load_ui_state()
+            except Exception:
+                pass
+        self._apply_settings(sid=sid)
+        return True
+
+    def _apply_settings(self, initial: bool = False, sid: str | None = None) -> None:
+        """把设置应用到界面（初始启动时 initial=True 全量刷一遍）。"""
+        if initial or (sid or "").startswith("tabs/"):
+            self._apply_tab_visibility()
+        if initial or (sid or "").startswith("subplots/"):
+            self._apply_subplot_visibility()
+        if initial or sid == "prefs/x_mode":
+            self._apply_xmode_pref()
+        if initial or sid == "prefs/plot_fill":
+            self._apply_fill_pref()
+        # 设置页开着时刷新三态按钮（主题）
+        dlg = getattr(self, "_settings_dlg", None)
+        if dlg is not None:
+            try:
+                dlg.sync_theme()
+            except Exception:
+                pass
+
+    def _apply_tab_visibility(self) -> None:
+        """按设置隐藏/显示工具栏（页签条）上的大分类。"""
+        if not hasattr(self, "nb") or not hasattr(self, "_tabs"):
+            return
+        cur_key = self._current_tab_key()
+        vis = _visible_tab_keys(self._settings)
+        self._visible_tabs = vis
+        labels = [lbl for k, lbl in TAB_ITEMS if k in vis]
+        self.nb.blockSignals(True)
+        self.nb.setItems(labels)
+        idx = vis.index(cur_key) if cur_key in vis else 0
+        self.nb.setCurrentIndex(idx)
+        self.nb.blockSignals(False)
+        self.nb.update()
+        self._on_tab_changed(idx)
+
+    def _apply_subplot_visibility(self) -> None:
+        """按设置隐藏/显示各分类下的子图（由各面板的 set_hidden_items 应用）。"""
+        mapping = (
+            ("main", "plots"), ("tyres", "tyres"), ("gg", "gg"),
+            ("delta", "delta"), ("attitude", "attitude"),
+        )
+        for page, attr in mapping:
+            panel = getattr(self, attr, None)
+            if panel is None:
+                continue
+            fn = getattr(panel, "set_hidden_items", None)
+            if not callable(fn):
+                continue
+            try:
+                fn(hidden_subplots(self._settings, page))
+            except Exception:
+                pass
+
+    def _apply_xmode_pref(self) -> None:
+        mode = str((self._settings.get("prefs") or {}).get("x_mode", "time"))
+        try:
+            self._apply_xmode_index(1 if mode == "progress" else 0)
+        except Exception:
+            pass
+
+    def _apply_fill_pref(self) -> None:
+        on = bool((self._settings.get("prefs") or {}).get("plot_fill", True))
+        try:
+            self.plots.set_fill_enabled(on)
+        except Exception:
+            pass
+
+    def _open_settings(self) -> None:
+        """打开设置页（右上角「设置」按钮）。"""
+        if self._settings_dlg is None:
+            dlg = SettingsDialog(self, self)
+            dlg.setStyleSheet(_qss() + dialog_qss())
+            self._settings_dlg = dlg
+        try:
+            self._settings_dlg.setStyleSheet(_qss() + dialog_qss())
+            self._settings_dlg.sync_theme()
+            self._settings_dlg.sync_update()
+        except Exception:
+            pass
+        if not self._settings_dlg.isVisible():
+            try:                       # 首次打开：居中到主窗口上
+                g = self.geometry()
+                dg = self._settings_dlg.geometry()
+                self._settings_dlg.move(g.center().x() - dg.width() // 2,
+                                        g.center().y() - dg.height() // 2)
+            except Exception:
+                pass
+        self._settings_dlg.show()
+        self._settings_dlg.raise_()
+        self._settings_dlg.activateWindow()
 
     # ------------------------------------------------------------ 导出
     def _export(self, what: str) -> None:
@@ -1666,25 +1872,30 @@ class App(QMainWindow):
         sender = self.sender()
         if sender is self.seg_x:
             i = args[0] if args else self.seg_x.currentIndex()
-            # 同步影子单选
-            self.rad_prog.blockSignals(True)
-            self.rad_time.blockSignals(True)
-            self.rad_prog.setChecked(i == 1)
-            self.rad_time.setChecked(i == 0)
-            self.rad_prog.blockSignals(False)
-            self.rad_time.blockSignals(False)
         else:
-            # 单选触发的：反向同步分段控件
             i = 1 if self.rad_prog.isChecked() else 0
-            if self.seg_x.currentIndex() != i:
-                self.seg_x.blockSignals(True)
-                self.seg_x.setCurrentIndex(i)
-                self.seg_x.blockSignals(False)
-                self.seg_x.update()
+        self._apply_xmode_index(i)
 
+    def _apply_xmode_index(self, i: int) -> None:
+        """
+        把 X 轴模式设成 0=圈内时间 / 1=赛道进度（同步 seg_x、影子单选、曲线）。
+
+        设置页的「X 轴默认模式」/ 工具栏切换 / 启动恢复都走这里（2026-12-19）。
+        """
+        i = 1 if int(i) == 1 else 0
+        self.seg_x.blockSignals(True)
+        self.seg_x.setCurrentIndex(i)
+        self.seg_x.blockSignals(False)
+        self.seg_x.update()
+        self.rad_prog.blockSignals(True)
+        self.rad_time.blockSignals(True)
+        self.rad_prog.setChecked(i == 1)
+        self.rad_time.setChecked(i == 0)
+        self.rad_prog.blockSignals(False)
+        self.rad_time.blockSignals(False)
         mode = "progress" if i == 1 else "time"
         self.plots.set_xmode(mode)
-        if mode == "progress" and len(self.plots._laps) > 1:
+        if mode == "progress" and len(getattr(self.plots, "_laps", [])) > 1:
             self.lbl_hint.setText("多圈已按赛道进度对齐")
         else:
             self.lbl_hint.setText("")
@@ -2390,6 +2601,22 @@ class App(QMainWindow):
         except Exception:
             pass
         self._fill_corner_table()
+
+    def _on_manual_corners_changed(self, _sess=None) -> None:
+        """
+        赛道图上人工标定/清除弯道后的回调（2026-12-19）。
+
+        `corners_for_session()` 的缓存（`_plot_corners_cache`）要作废，
+        然后重画当前显示的圈 —— 顺带刷新弯道表、曲线底纹、赛道图。
+        """
+        self._plot_corners_cache = None
+        if self._sess is None:
+            return
+        laps = list(self._sel_laps or self._sess.laps or [])
+        try:
+            self._draw_all(laps)
+        except Exception:
+            pass
 
     def _fill_corner_table(self) -> None:
         """

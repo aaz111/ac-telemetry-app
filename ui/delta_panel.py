@@ -33,6 +33,7 @@ class DeltaPanel(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._boxes: dict[str, _PlotBox] = {}
+        self._hidden: set[str] = set()      # 设置页隐藏的子图（2026-12-19）
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(6, 6, 6, 2)
@@ -85,6 +86,41 @@ class DeltaPanel(QWidget):
         b_v.pi.setTitle("速度差（正=更快）", color=C["text_dim"], size="9pt")
 
         b_v.pi.setXLink(b_t.pi)
+        self._apply_hidden()
+
+    def set_hidden_items(self, keys) -> None:
+        """设置页：隐藏 时间差（'time'）/ 速度差（'speed'）子图（2026-12-19）。"""
+        ks = {k for k in (keys or ()) if k in ("time", "speed")}
+        if ks == self._hidden:
+            return
+        self._hidden = ks
+        if self._sess is not None and self._laps:
+            try:
+                self.draw(self._sess, self._laps)
+                return
+            except Exception:
+                pass
+        self._apply_hidden()
+
+    def _apply_hidden(self) -> None:
+        if not self._boxes:
+            return
+        order = ["time", "speed"]
+        heights = {"time": 120, "speed": 100}
+        vis = [k for k in order if k not in self._hidden]
+        if not vis:
+            vis = list(order)               # 兜底：一个不显示时全显
+        try:
+            lay = self.glw.ci.layout
+            for i, k in enumerate(order):
+                b = self._boxes.get(k)
+                if b is None:
+                    continue
+                b.set_shown(k in vis)
+                lay.setRowMaximumHeight(i, 16777215 if k in vis else 0)
+                lay.setRowStretchFactor(i, heights[k] if k in vis else 0)
+        except Exception:
+            pass
 
     def draw(self, sess, laps: list) -> None:
         self._sess, self._laps = sess, laps

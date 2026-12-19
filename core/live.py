@@ -123,6 +123,13 @@ class LiveSession:
         self.static = None
         self.frames: list[Frame] = []
         self.laps: list[Lap] = []
+        # 仪表用的附加实时字段（2026-12-18 新增）
+        # ----------------------------------------
+        # 有些实时值（刹车比、DRS、引擎模式/引擎制动、燃油、当前圈计时
+        # iCurrentTime）只用于仪表显示，不必进 Frame/存档格式。
+        # 采样线程每帧在锁内整体替换本字典，GUI 线程读一份拷贝，
+        # 不新增数据类型、也不改 parsed 存档的键。
+        self.extra: dict = {}
         self.t0 = 0.0
         self.running = False
         self.error: str = ""
@@ -139,6 +146,9 @@ class LiveSession:
         self._lap_no = 0
         self._prev_ncp = 0.0
         self._prev_cl = -1          # 上一帧 completedLaps（-1 = 未初始化）
+        self._prev_cur_ms = 0       # 上一帧 iCurrentTime（检测会话重置）
+        self._time_reset_idx = None  # iCurrentTime 归零帧在 _cur_lap_frames 里的位置
+        self._time_reset_age = 0
         self._prev_x = 0.0
         self._prev_z = 0.0
         self._cur_lap_start_t = 0.0
@@ -187,6 +197,9 @@ class LiveSession:
             self._lap_no = 0
             self._prev_ncp = 0.0
             self._prev_cl = -1
+            self._prev_cur_ms = 0
+            self._time_reset_idx = None
+            self._time_reset_age = 0
             self._prev_x = 0.0
             self._prev_z = 0.0
             self._total_frames = 0
@@ -271,6 +284,24 @@ class LiveSession:
                 if len(self.frames) > self.max_frames:
                     # 超长采集时丢最早的帧，防止内存爆
                     self.frames = self.frames[-self.max_frames:]
+                self.extra = {
+                    "current_time_ms": int(g.iCurrentTime),
+                    "best_time_ms": int(g.iBestTime),
+                    "brakeBias": float(p.brakeBias),
+                    "drs": float(p.drs),
+                    "engineBrake": int(p.engineBrake),
+                    "fuel": float(p.fuel),
+                    "maxFuel": float(getattr(self.static, "maxFuel", 0.0) or 0.0),
+                    "ersRecoveryLevel": int(p.ersRecoveryLevel),
+                    "ersPowerLevel": int(p.ersPowerLevel),
+                    "ersCharge": float(p.kersCharge),
+                    "kersCurrentKJ": float(p.kersCurrentKJ),
+                    "tc": float(p.tc),
+                    "abs": float(p.abs),
+                    "completedLaps": int(g.completedLaps),
+                    "currentSectorIndex": int(g.currentSectorIndex),
+                    "lastSectorTime": int(g.lastSectorTime),
+                }
                 self._update_laps(f, g)
 
     # ------------------------------------------------------------ 切圈
@@ -300,6 +331,52 @@ class LiveSession:
         cl_wrapped = (self._prev_cl >= 0 and f.completedLaps >= 0
                       and f.completedLaps > self._prev_cl)
 
+        # 2026-12-18 用户实测：开始新一圈（首圈）时，上个不完整圈的
+        # mini sector 数据没清掉；后来 23:17 实测又发现"跑完一圈没记录"。
+        # 两个现象同源，都是下面这段会话重置判断：
+        #
+        # ⚠ 实测（monza_raw 图形共享内存）：正常跨线时 **iCurrentTime
+        #   先归零、completedLaps 下一帧才 +1**：
+        #     帧4256  cl 0→0  curMs 95856→21   lastLapMs=95877
+        #     帧4257  cl 0→1  curMs 21→42
+        #   旧写法看到 4256 的 curMs 归零（cl 还没变）就立刻清空
+        #   `_cur_lap_frames` → 整圈帧被扔；4257 cl 递增时只剩 1~2 帧、
+        #   命中「残段≤10 帧丢弃」→ **这圈永远不进 self.laps**。
+        #
+        # 修法：iCurrentTime 归零时**先记住归零帧在帧列表里的位置**，
+        # 等 5 帧看 completedLaps 是否跟上：
+        #   - 跟上（正常跨线）→ 照常切圈，帧照常累积（回到旧行为）；
+        #   - 没跟上（出场圈不计圈 / 重开）→ 才把归零帧之前的旧残段截掉，
+        #     从归零帧起算新圈。
+        # 这样 mini sector 不残留、正常圈也能记录。
+        cur_ms = int(getattr(g, "iCurrentTime", 0) or 0)
+        cl_reset = (self._prev_cl >= 0 and f.completedLaps >= 0
+                    and f.completedLaps < self._prev_cl)
+        time_reset = (self._prev_cur_ms > 1000 and cur_ms > 0
+                      and cur_ms < self._prev_cur_ms - 1000)
+        if cl_reset:
+            self._cur_lap_frames = []
+            self._cur_lap_start_t = f.t
+            self._time_reset_idx = None
+            self._time_reset_age = 0
+        elif self._time_reset_idx is not None and not cl_wrapped:
+            # 归零后等待 cl 跟上；超时仍未跟上 → 归零帧就是新圈起点
+            self._time_reset_age += 1
+            if self._time_reset_age >= 5:
+                idx = max(0, min(self._time_reset_idx,
+                                 len(self._cur_lap_frames)))
+                kept = self._cur_lap_frames[idx:]
+                self._cur_lap_frames = kept
+                if kept:
+                    self._cur_lap_start_t = kept[0].t
+                    for fr in kept:
+                        fr.lap = self._lap_no + 1
+                self._time_reset_idx = None
+                self._time_reset_age = 0
+        elif time_reset and not cl_wrapped:
+            self._time_reset_idx = len(self._cur_lap_frames)
+            self._time_reset_age = 0
+
         # ② ncp 回绕（兜底，且仅在没有游戏计时时才用）
         ncp_wrapped = False
         if not cl_wrapped and self._prev_cl < 0:
@@ -310,7 +387,18 @@ class LiveSession:
                 if gap < 50:
                     ncp_wrapped = True
 
+        # 跨线但残段太短（<10 帧）不足以成圈：不记圈，但**必须丢弃残段**，
+        # 否则它会被算进新圈（mini sector 会带上旧数据）
+        if cl_wrapped and len(self._cur_lap_frames) <= 10:
+            self._cur_lap_frames = []
+            self._cur_lap_start_t = f.t
+            self._time_reset_idx = None
+            self._time_reset_age = 0
+
         if (cl_wrapped or ncp_wrapped) and len(self._cur_lap_frames) > 10:
+            # 正常跨线：之前挂起的"iCurrentTime 归零"不用再截（cl 跟上了）
+            self._time_reset_idx = None
+            self._time_reset_age = 0
             self._lap_no += 1
             lap_frames = self._cur_lap_frames
             # **边界帧不共享**（2026-12-04 修）：原来 `lap_frames.append(f)`
@@ -386,6 +474,7 @@ class LiveSession:
         self._prev_y = f.y
         self._prev_z = f.z
         self._prev_cl = f.completedLaps
+        self._prev_cur_ms = cur_ms
 
     # ------------------------------------------------------------ 保存
     def track_length(self) -> float:

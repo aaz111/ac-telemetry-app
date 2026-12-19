@@ -53,6 +53,8 @@ a = Analysis(
         # 等弯道识别接进 UI 后（顶层 import）这行仍可保留，无害。
         "core.corners",
         "core.ai_line",
+        "core.updater",
+        "ui.update_controller",
     ],
     hookspath=[],
     hooksconfig={},

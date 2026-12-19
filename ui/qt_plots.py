@@ -518,6 +518,17 @@ class _Overlay(QLabel):
             self._sync()
         return False
 
+    def showEvent(self, ev) -> None:                       # noqa: N802
+        # 重新显示时也要按 target 对齐（2026-12-19 修）：
+        # 之前 `_empty_hint()` 只把几何设成 parent 全尺寸，等下一次 Resize
+        # 事件才 `_sync()` → 右键关闭悬浮窗、切回曲线页时，提示层盖住整个
+        # LivePanel（包括工具栏按钮），改变窗口大小才恢复。
+        super().showEvent(ev)
+        try:
+            self._sync()
+        except Exception:
+            pass
+
 
 def _empty_hint(widget: QWidget, text: str = "未选中圈次",
                 target: QWidget | None = None) -> None:
@@ -534,7 +545,11 @@ def _empty_hint(widget: QWidget, text: str = "未选中圈次",
         lbl = _Overlay(widget, target)
         widget._empty = lbl
     lbl.setText(text)
-    lbl.setGeometry(widget.rect())
+    # 有 target 时必须立刻按 target 对齐（别先铺满整个 widget 等 Resize）
+    try:
+        lbl._sync()
+    except Exception:
+        lbl.setGeometry(widget.rect())
     lbl.show()
     lbl.raise_()
 
@@ -562,6 +577,9 @@ class PlotPanel(QWidget):
         self._solo: Lap | None = None
         self._xmode = "time"
         self._boxes: dict[str, _PlotBox] = {}
+        # 设置页（2026-12-19）：被隐藏的子图 key / 色块填充开关
+        self._hidden_keys: set[str] = set()
+        self._fill_enabled: bool = True
         self._vlines: list[pg.InfiniteLine] = []
         self._kw_range = 0.0
         self._records: dict = {}      # 历史最快记录，由主窗口注入
@@ -781,6 +799,8 @@ class PlotPanel(QWidget):
     def set_focus(self, key: str | None) -> None:
         """聚焦某一张图（key 见 self._boxes），None 恢复四联全显。"""
         key = key if key in self._boxes else None
+        if key in getattr(self, "_hidden_keys", set()):
+            key = None
         if key == self._focus:
             return
         self._focus = key
@@ -791,13 +811,20 @@ class PlotPanel(QWidget):
             self._apply_focus()
 
     def _apply_focus(self) -> None:
-        """按 self._focus 显示/隐藏各绘图区。"""
+        """按 self._focus 与设置页的隐藏列表显示/隐藏各绘图区。"""
         if not self._boxes:
             return
         f = self._focus
+        hidden = getattr(self, "_hidden_keys", set())
+        if f in hidden:
+            f = None
         order = ("pedal", "gear", "ers", "pwr")
+        show_keys = ([f] if f is not None else
+                     [k for k in order if k not in hidden])
+        if not show_keys:
+            show_keys = list(order)            # 兜底：一个都不显示时全显
         for k, box in self._boxes.items():
-            box.set_shown(f is None or k == f)
+            box.set_shown(k in show_keys)
         # ⚠ 光 setVisible(False) 不够：pyqtgraph 的 QGraphicsGridLayout 会给
         # 隐藏项保留一个最小行高（实测 50.5 px），聚焦后底下仍留一条空白。
         # 必须同时把该行 setRowMaximumHeight(0)，才能压到 0.5 px。
@@ -806,16 +833,15 @@ class PlotPanel(QWidget):
             for i, k in enumerate(order):
                 if k not in self._boxes:
                     continue
-                if f is None:
+                if k in show_keys:
                     lay.setRowMaximumHeight(i, 16777215)   # QWIDGETSIZE_MAX
-                    lay.setRowStretchFactor(i, (115, 115, 72, 78)[i])
-                else:
-                    if k == f:
-                        lay.setRowMaximumHeight(i, 16777215)
+                    if f is not None:
                         lay.setRowStretchFactor(i, 100)
                     else:
-                        lay.setRowMaximumHeight(i, 0)
-                        lay.setRowStretchFactor(i, 0)
+                        lay.setRowStretchFactor(i, (115, 115, 72, 78)[i])
+                else:
+                    lay.setRowMaximumHeight(i, 0)
+                    lay.setRowStretchFactor(i, 0)
         except Exception:
             pass
         # 两个条只在整体视图下有意义；聚焦单图时隐藏，避免占位错位。
@@ -838,6 +864,34 @@ class PlotPanel(QWidget):
             }.get(f, f)
             self._info.setText(f"已放大：{title}　·　再点一下该图还原四联视图")
 
+    # ------------------------------------------------- 设置页（2026-12-19）
+    def set_hidden_items(self, keys) -> None:
+        """设置页：隐藏指定的子图 key（pedal/gear/ers/pwr）。"""
+        ks = {k for k in (keys or ()) if k in ("pedal", "gear", "ers", "pwr")}
+        if ks == getattr(self, "_hidden_keys", set()):
+            return
+        self._hidden_keys = ks
+        if self._focus in ks:
+            self._focus = None
+        self._apply_focus()
+        if self._sess is not None and self._laps:
+            try:
+                self.draw(self._sess, self._laps, self._best)
+            except Exception:
+                pass
+
+    def set_fill_enabled(self, on: bool) -> None:
+        """设置页：主曲线色块填充开关（关闭后只画线）。"""
+        on = bool(on)
+        if on == getattr(self, "_fill_enabled", True):
+            return
+        self._fill_enabled = on
+        if self._sess is not None and self._laps:
+            try:
+                self.draw(self._sess, self._laps, self._best)
+            except Exception:
+                pass
+
     def set_xmode(self, mode: str) -> None:
         if mode == self._xmode:
             return
@@ -859,7 +913,11 @@ class PlotPanel(QWidget):
 
         两条必须用**同一个** left/right，否则缩放后上下会错位。
         """
-        b = self._boxes.get("pedal")
+        hidden = getattr(self, "_hidden_keys", set())
+        b = next((box for k, box in self._boxes.items()
+                  if k not in hidden), None)
+        if b is None:
+            b = self._boxes.get("pedal")
         if b is None:
             return
         try:
@@ -1734,7 +1792,7 @@ class PlotPanel(QWidget):
                 self._kw_range = mx
 
         # ---- 油门 / 刹车 ----
-        if hi:
+        if hi and self._fill_enabled:
             b["pedal"].fill(t, gas, 0, C["gas"], 0.20, z=-10)
             b["pedal"].fill(t, brk, 0, C["brake"], 0.20, z=-10)
         b["pedal"].plot(t, gas, _pen(C["gas"], lw, alpha), z=5)
@@ -1743,7 +1801,7 @@ class PlotPanel(QWidget):
         # ---- 速度（先画，在下层） / 挡位（后画，在上层） ----
         spd_col = C["speed"] if hi else C["speed_dim"]
         svb = b["gear"].rvb
-        if hi and svb is not None:
+        if hi and svb is not None and self._fill_enabled:
             b["gear"].fill(t, kmh, 0, spd_col, 0.10, vb=svb, z=1)
         if svb is not None:
             b["gear"].plot(t, kmh, _pen(spd_col, lw, alpha), vb=svb, z=2)
@@ -1753,7 +1811,7 @@ class PlotPanel(QWidget):
 
         # ---- 电量 ----
         if chg.max() > 0.5:
-            if hi:
+            if hi and self._fill_enabled:
                 # **基线用 0，与油门/刹车/速度一致**（2026-12-05 修）
                 #
                 # 原来填到 `min(chg) - 2`，理由是"从 0 填会糊住整块底"。
@@ -1780,7 +1838,7 @@ class PlotPanel(QWidget):
             kvb = b["pwr"].rvb
             if kvb is None:
                 return
-            if hi:
+            if hi and self._fill_enabled:
                 # 基线是 0：不满足条件的点置 0，填充高度为 0 自然看不见
                 b["pwr"].fill(t, np.where(kw > 0, kw, 0.0), 0,
                               C["ers_reg"], 0.22, vb=kvb, z=-10)
@@ -2079,6 +2137,7 @@ class TyrePanel(QWidget):
 
         self._boxes: list[_PlotBox] = []
         self._focus: int | None = None
+        self._hidden: set[int] = set()   # 设置页隐藏的子图下标（2026-12-19）
         self._empty = None
         self.draw(None, [])
         self.glw.scene().sigMouseClicked.connect(self._on_click)
@@ -2105,37 +2164,58 @@ class TyrePanel(QWidget):
     def set_focus(self, idx: int | None) -> None:
         self._focus = idx if (idx is not None and 0 <= idx < len(self._boxes)) \
             else None
+        if self._focus in getattr(self, "_hidden", set()):
+            self._focus = None
         self._apply_focus()
+
+    def set_hidden_items(self, keys) -> None:
+        """设置页：隐藏指定子图（keys 为下标字符串 '0'..'5'，或 int）。"""
+        out: set[int] = set()
+        for k in keys or ():
+            try:
+                i = int(k)
+            except (TypeError, ValueError):
+                continue
+            if 0 <= i < len(self._boxes):
+                out.add(i)
+        if out == getattr(self, "_hidden", set()):
+            return
+        self._hidden = out
+        if self._focus in out:
+            self._focus = None
+        self._apply_focus()
+        if getattr(self, "_sess", None) is not None and getattr(self, "_laps", None):
+            try:
+                self.draw(self._sess, self._laps)
+            except Exception:
+                pass
 
     def _apply_focus(self) -> None:
         if not self._boxes:
             return
         f = self._focus
+        hidden = getattr(self, "_hidden", set())
+        if f in hidden:
+            f = None
+        visible = ({f} if f is not None
+                   else set(range(len(self._boxes))) - hidden)
+        if not visible:
+            visible = set(range(len(self._boxes)))   # 兜底
         MAXH = 16777215           # QWIDGETSIZE_MAX
         MAXW = 16777215
         try:
             lay = self.glw.ci.layout
             for i, box in enumerate(self._boxes):
-                box.set_shown(f is None or i == f)
-                row, col = divmod(i, 2)
-                if f is None:
-                    lay.setRowMaximumHeight(row, MAXH)
-                    lay.setRowStretchFactor(row, 100)
-                else:
-                    lay.setRowMaximumHeight(row, MAXH if row == f // 2 else 0)
-                    lay.setRowStretchFactor(row, 100 if row == f // 2 else 0)
-            # ⚠ 列是【共享】的：同一列里有多张图，必须在循环外按列一次性设，
-            # 否则循环里后面的隐藏项会把该列的 MaximumWidth 又设回 0，
-            # 结果聚焦的那张宽度只剩几十像素（实测踩到，曲线全挤在左边）。
-            if f is None:
-                for c in (0, 1):
-                    lay.setColumnMaximumWidth(c, MAXW)
-                    lay.setColumnStretchFactor(c, 100)
-            else:
-                want = f % 2
-                for c in (0, 1):
-                    lay.setColumnMaximumWidth(c, MAXW if c == want else 0)
-                    lay.setColumnStretchFactor(c, 100 if c == want else 0)
+                box.set_shown(i in visible)
+            # 行/列只要还有一张可见的图就保留（共享列/行，不能在循环里逐项设）
+            rows = {i // 2 for i in visible}
+            cols = {i % 2 for i in visible}
+            for r in (0, 1, 2):
+                lay.setRowMaximumHeight(r, MAXH if r in rows else 0)
+                lay.setRowStretchFactor(r, 100 if r in rows else 0)
+            for c in (0, 1):
+                lay.setColumnMaximumWidth(c, MAXW if c in cols else 0)
+                lay.setColumnStretchFactor(c, 100 if c in cols else 0)
         except Exception:
             pass
         if f is not None:
@@ -2299,6 +2379,7 @@ class GGPanel(QWidget):
         self._pi = None
         self._pt = None
         self._focus: int | None = None      # 0=G-G 图, 1=加速度时序
+        self._hidden: set[str] = set()      # 设置页隐藏：'gg' / 'time'（2026-12-19）
         self._gg_lim = 0.0                  # G-G 图当前的范围半径（g）
         self._refitting = False             # _refit_gg 防重入
         self.draw(None, [])
@@ -2318,15 +2399,35 @@ class GGPanel(QWidget):
 
     def set_focus(self, which: int | None) -> None:
         self._focus = which if which in (0, 1) else None
+        if (self._focus == 0 and "gg" in getattr(self, "_hidden", set())) or \
+                (self._focus == 1 and "time" in getattr(self, "_hidden", set())):
+            self._focus = None
+        self._apply_focus()
+
+    def set_hidden_items(self, keys) -> None:
+        """设置页：隐藏 G-G 图（'gg'）或加速度时序（'time'）。"""
+        ks = {k for k in (keys or ()) if k in ("gg", "time")}
+        if ks == getattr(self, "_hidden", set()):
+            return
+        self._hidden = ks
+        if (self._focus == 0 and "gg" in ks) or \
+                (self._focus == 1 and "time" in ks):
+            self._focus = None
         self._apply_focus()
 
     def _apply_focus(self) -> None:
         if self._pi is None or self._pt is None:
             return
         f = self._focus
-        # 0 → 只看 G-G 图，1 → 只看时序，None → 左右并排
-        show_gg = f in (None, 0)
-        show_t = f in (None, 1)
+        hidden = getattr(self, "_hidden", set())
+        if (f == 0 and "gg" in hidden) or (f == 1 and "time" in hidden):
+            f = None
+            self._focus = None
+        # 0 → 只看 G-G 图，1 → 只看时序，None → 左右并排（再排除被隐藏的）
+        show_gg = ("gg" not in hidden) and (f in (None, 0))
+        show_t = ("time" not in hidden) and (f in (None, 1))
+        if not show_gg and not show_t:
+            show_gg = show_t = True          # 兜底：都隐藏时全显
         self.glw_gg.setVisible(show_gg)
         self.cbar.setVisible(show_gg)
         self.glw_t.setVisible(show_t)
