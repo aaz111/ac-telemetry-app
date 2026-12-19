@@ -1364,8 +1364,8 @@ def selftest() -> int:
         from core import updater as _up
         from core.app_info import APP_VERSION as _AV
 
-        # 版本号与比较：第二位进位后的当前发布版本
-        assert _AV == "4.5.2", f"APP_VERSION 应为 4.5.2，实际 {_AV}"
+        # 版本号与比较：APP_VERSION 至少是 4.5.2（后续版本号会继续升）
+        assert _up.parse_version(_AV) >= (4, 5, 2), f"APP_VERSION 过低: {_AV}"
         assert _up.parse_version("v4.5.2") == (4, 5, 2)
         assert _up.is_newer("4.5.3", "4.5.2")
         assert not _up.is_newer("4.5.2", "4.5.2")
@@ -1401,8 +1401,12 @@ def selftest() -> int:
             def __init__(self, body):
                 self._b = body
 
-            def read(self):
-                return self._b
+            def read(self, amt=None):
+                if amt is None:
+                    out, self._b = self._b, b""
+                    return out
+                out, self._b = self._b[:amt], self._b[amt:]
+                return out
 
             def __enter__(self):
                 return self
@@ -1457,6 +1461,39 @@ def selftest() -> int:
             "latest.json 资产下载失败时应退回 setup 资产"
         assert not _got3.can_auto_install, "退路资产无 SHA 不应允许自动安装"
 
+        # API 退路：latest.json 浏览器地址失败时用 API 资产端点
+        # （api.github.com → release-assets，github.com 被拦也能拿到 sha 与安装包）
+        _rel_api = dict(_rel, tag_name="v9.9.11", assets=[
+            {"name": "latest.json",
+             "browser_download_url":
+                 "https://github.com/aaz111/ac-telemetry-app/releases/download/v9.9.11/latest.json",
+             "url": "https://api.github.com/repos/aaz111/ac-telemetry-app/releases/assets/101",
+             "size": 100},
+            {"name": "AC-Telemetry-Setup-v9.9.11-win64.exe",
+             "browser_download_url":
+                 "https://github.com/aaz111/ac-telemetry-app/releases/download/v9.9.11/AC-Telemetry-Setup-v9.9.11-win64.exe",
+             "url": "https://api.github.com/repos/aaz111/ac-telemetry-app/releases/assets/102",
+             "size": 5},
+        ])
+        _latest_api = {
+            "version": "9.9.11",
+            "url": "https://github.com/aaz111/ac-telemetry-app/releases/download/v9.9.11/AC-Telemetry-Setup-v9.9.11-win64.exe",
+            "sha256": "b" * 64, "size": 5, "notes": "api asset"}
+
+        def _opener_api2(req, timeout=None):
+            u = req.full_url
+            if u == _up.RELEASES_API:
+                return _Resp(_json.dumps(_rel_api).encode())
+            if u.endswith("/releases/assets/101"):
+                return _Resp(_json.dumps(_latest_api).encode())
+            raise OSError("blocked")
+
+        _got4 = _up.fetch_latest(current="4.5.2", opener=_opener_api2)
+        assert _got4 is not None and _got4.version == "9.9.11"
+        assert _got4.can_auto_install, "API 资产端点取到 latest.json 后应可自动安装"
+        assert _got4.api_url.endswith("/releases/assets/102"), \
+            f"api_url 不对: {_got4.api_url}"
+
         # 下载 + SHA-256：本地 HTTP server
         _payload = b"MZ" + bytes(range(256)) * 4
         _digest = _hl.sha256(_payload).hexdigest()
@@ -1487,6 +1524,24 @@ def selftest() -> int:
                     progress=lambda d, t: _seen.append((d, t)))
                 assert _p.is_file() and _p.read_bytes() == _payload, "下载内容不符"
                 assert _seen and _seen[-1][0] == len(_payload), "进度回调未到末尾"
+                # 有 api_url 时下载走 API 资产端点（github.com 不通的网络）
+                _api_info = _up.UpdateInfo(
+                    version="9.9.9",
+                    url="https://github.com/aaz111/ac-telemetry-app/releases/download/v9.9.9/AC-Telemetry-Setup-v9.9.9-win64.exe",
+                    sha256=_digest, size=len(_payload),
+                    asset_name="AC-Telemetry-Setup-v9.9.9-win64.exe",
+                    api_url="https://api.github.com/repos/aaz111/ac-telemetry-app/releases/assets/102")
+                _urls = []
+
+                def _opener_asset(req, timeout=None):
+                    _urls.append(req.full_url)
+                    return _Resp(_payload)
+
+                _pa = _up.download_update(_api_info, dest_dir=_P(_td) / "api",
+                                          opener=_opener_asset)
+                assert _pa.is_file() and _pa.read_bytes() == _payload
+                assert _urls and _urls[0] == _api_info.api_url, \
+                    "有 api_url 时下载没有走 API 资产端点"
                 _bad = _up.UpdateInfo(
                     version="9.9.9", url=_url, sha256="0" * 64,
                     size=len(_payload),

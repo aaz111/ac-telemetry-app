@@ -53,6 +53,9 @@ class UpdateInfo:
     notes: str = ""
     published_at: str = ""
     asset_name: str = ""
+    # GitHub API 资产端点（api.github.com → release-assets）：github.com 下载地址
+    # 不通时（api 可达）用它下载；为空时用 url。
+    api_url: str = ""
 
     @property
     def can_auto_install(self) -> bool:
@@ -141,39 +144,55 @@ def _from_release_api(release, opener, timeout: float) -> UpdateInfo | None:
     assets = release.get("assets") or []
     notes = str(release.get("body") or "")
     published = str(release.get("published_at") or "")
-    # 优先取同一 release 的 latest.json（带 sha256）
+    # 同 tag 的 setup 资产（拿到它的 API 端点，供 github.com 不通时下载）
+    setup_asset = None
+    for a in assets:
+        m = _ASSET_RE.match(str(a.get("name") or ""))
+        if m and m.group(1) == tag:
+            setup_asset = a
+            break
+    if setup_asset is None:
+        for a in assets:
+            if _ASSET_RE.match(str(a.get("name") or "")):
+                setup_asset = a
+                break
+
+    def _api_url(a):
+        u = str((a or {}).get("url") or "")
+        return u if u.startswith("https://") else ""
+
+    # 优先取同一 release 的 latest.json（带 sha256）：先试浏览器下载地址，
+    # 失败再试 API 资产端点（api.github.com → release-assets，可绕开 github.com 被拦）
     for a in assets:
         if str(a.get("name") or "") == "latest.json":
-            url = str(a.get("browser_download_url") or "")
-            if url.startswith("https://"):
-                # latest.json 资产在 github.com 下载地址上；某些网络只有 api.github.com
-                # 可达（github.com 被拦/超时）→ 取不到就继续走下面的 setup 资产回退，
-                # 不能因为这一个资产下载失败就把整个 API 退路也判失败。
+            cands = []
+            if str(a.get("browser_download_url") or "").startswith("https://"):
+                cands.append(str(a["browser_download_url"]))
+            if _api_url(a):
+                cands.append(_api_url(a))
+            for url in cands:
                 try:
                     data = _read_json(opener, url, timeout)
                     info = parse_latest_json(data)
                     if parse_version(info.version) == parse_version(tag):
-                        if not info.notes:
-                            from dataclasses import replace
-                            info = replace(info, notes=notes)
-                        return info
+                        from dataclasses import replace
+                        return replace(info, notes=info.notes or notes,
+                                       api_url=_api_url(setup_asset))
                 except Exception:
-                    pass
+                    continue
     # 退一步：直接用 setup exe 资产（没有 sha256 → 只能手动安装）
-    for a in assets:
-        name = str(a.get("name") or "")
+    if setup_asset is not None:
+        name = str(setup_asset.get("name") or "")
         m = _ASSET_RE.match(name)
-        if not m:
-            continue
-        url = str(a.get("browser_download_url") or "")
-        if not url.startswith("https://"):
-            continue
-        try:
-            asize = int(a.get("size") or 0)
-        except (TypeError, ValueError):
-            asize = 0
-        return UpdateInfo(version=tag, url=url, size=asize, notes=notes,
-                          published_at=published, asset_name=name)
+        url = str(setup_asset.get("browser_download_url") or "")
+        if m and url.startswith("https://"):
+            try:
+                asize = int(setup_asset.get("size") or 0)
+            except (TypeError, ValueError):
+                asize = 0
+            return UpdateInfo(version=tag, url=url, size=asize, notes=notes,
+                              published_at=published, asset_name=name,
+                              api_url=_api_url(setup_asset))
     return None
 
 
@@ -254,7 +273,8 @@ def download_update(info: UpdateInfo, dest_dir: Path | None = None,
 
     progress(done_bytes, total_bytes) — total 未知时为 0。
     """
-    if not allow_insecure and not info.url.lower().startswith("https://"):
+    src = info.api_url or info.url
+    if not allow_insecure and not src.lower().startswith("https://"):
         raise UpdateError("拒绝下载非 https 的更新地址")
     name = info.asset_name or Path(urllib.parse.urlparse(info.url).path).name
     if not name.lower().endswith(".exe") or "/" in name or "\\" in name:
@@ -269,7 +289,7 @@ def download_update(info: UpdateInfo, dest_dir: Path | None = None,
     h = hashlib.sha256()
     total = 0
     try:
-        with op(_request(info.url), timeout=timeout) as resp:
+        with op(_request(src), timeout=timeout) as resp:
             length = resp.headers.get("Content-Length") if getattr(resp, "headers", None) else None
             expected = info.size or (int(length) if length and str(length).isdigit() else 0)
             content_type = ""

@@ -21,7 +21,8 @@ Assetto Corsa 共享内存遥测的离线分析与可视化工具。
 
 设置页（右上角「设置」）→「软件信息」→ **检查更新**：
 
-- 从 GitHub Release 的 `latest.json`（失败则退回 GitHub Releases API）
+- 从 GitHub Release 的 `latest.json`（失败则退回 GitHub Releases API；
+  github.com 下载地址不通时改走 GitHub API 资产端点 `api.github.com → release-assets`）
   查最新版本；有新版本显示版本号与更新说明
 - 「下载并安装」→ 进度条 → **SHA-256 + 大小校验** → 再次确认 →
   程序退出、静默安装、自动重新启动
@@ -500,4 +501,3 @@ ui/                      PySide6 界面
 - 实时页的「对比最快圈」在合成数据下两圈重合时看不出来，真实数据才有差异
 - `flag` 只实测过 NO_FLAG(0) / YELLOW(2) / CHECKERED(5) / PENALTY(6)，
   BLUE(1) / BLACK(3) / WHITE(4) 尚未在游戏中触发验证
-
