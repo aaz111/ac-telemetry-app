@@ -1434,6 +1434,29 @@ def selftest() -> int:
         assert _got2 is not None and _got2.version == "9.9.10"
         assert not _got2.can_auto_install, "无 sha256 的资产不应允许自动安装"
 
+        # API 退路里 latest.json 资产下载失败（如 github.com 下载被拦）→ 仍应退回
+        # setup 资产（无 SHA-256 → 只能手动打开下载页），不能把整个检查判失败
+        _rel_blocked = dict(_rel, assets=[
+            {"name": "latest.json",
+             "browser_download_url":
+                 "https://github.com/aaz111/ac-telemetry-app/releases/download/v9.9.10/latest.json",
+             "size": 100},
+            {"name": "AC-Telemetry-Setup-v9.9.10-win64.exe",
+             "browser_download_url":
+                 "https://github.com/aaz111/ac-telemetry-app/releases/download/v9.9.10/AC-Telemetry-Setup-v9.9.10-win64.exe",
+             "size": 5},
+        ])
+
+        def _opener_blocked(req, timeout=None):
+            if "api.github.com" in req.full_url:
+                return _Resp(_json.dumps(_rel_blocked).encode())
+            raise OSError("blocked")
+
+        _got3 = _up.fetch_latest(current="4.5.2", opener=_opener_blocked)
+        assert _got3 is not None and _got3.version == "9.9.10", \
+            "latest.json 资产下载失败时应退回 setup 资产"
+        assert not _got3.can_auto_install, "退路资产无 SHA 不应允许自动安装"
+
         # 下载 + SHA-256：本地 HTTP server
         _payload = b"MZ" + bytes(range(256)) * 4
         _digest = _hl.sha256(_payload).hexdigest()

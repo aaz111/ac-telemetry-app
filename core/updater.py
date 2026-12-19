@@ -146,14 +146,19 @@ def _from_release_api(release, opener, timeout: float) -> UpdateInfo | None:
         if str(a.get("name") or "") == "latest.json":
             url = str(a.get("browser_download_url") or "")
             if url.startswith("https://"):
-                data = _read_json(opener, url, timeout)
-                info = parse_latest_json(data)
-                if parse_version(info.version) == parse_version(tag):
-                    if not info.notes:
-                        from dataclasses import replace
-                        info = replace(info, notes=notes)
-                    return info
-                raise UpdateError("latest.json 版本与 release tag 不一致")
+                # latest.json 资产在 github.com 下载地址上；某些网络只有 api.github.com
+                # 可达（github.com 被拦/超时）→ 取不到就继续走下面的 setup 资产回退，
+                # 不能因为这一个资产下载失败就把整个 API 退路也判失败。
+                try:
+                    data = _read_json(opener, url, timeout)
+                    info = parse_latest_json(data)
+                    if parse_version(info.version) == parse_version(tag):
+                        if not info.notes:
+                            from dataclasses import replace
+                            info = replace(info, notes=notes)
+                        return info
+                except Exception:
+                    pass
     # 退一步：直接用 setup exe 资产（没有 sha256 → 只能手动安装）
     for a in assets:
         name = str(a.get("name") or "")
