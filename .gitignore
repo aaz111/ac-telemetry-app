@@ -70,6 +70,8 @@ HANDOVER.md
 CORNER_CALIBRATION_TESTLOG.md
 # 安装包 / 应用内更新的开发测试记录：只留本地
 INSTALLER_UPDATE_TESTLOG.md
+# 仪表显示项可配置的开发测试记录：只留本地
+DASH_CONFIG_TESTLOG.md
 
 # 自检 / 验证脚本：本地开发用，依赖个人 data/
 check_*.py

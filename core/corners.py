@@ -290,6 +290,16 @@ GRADE_NAMES = {
     "sweeper": "高速缓弯",
 }
 
+# 弯道分级配色（红/橙/黄/绿/浅蓝）——赛道地图弯道叠加层与路书图标共用同一套
+# （2026-12-21 起从 TrackPanel.CORNER_COLORS 提升到这里作单一来源）
+GRADE_COLORS = {
+    "hairpin": "#ff3b30",     # 红
+    "slow": "#ff9500",        # 橙
+    "medium": "#ffcc00",      # 黄
+    "fast": "#34c759",        # 绿
+    "sweeper": "#5ac8fa",     # 浅蓝
+}
+
 
 def grade_of(radius: float) -> str:
     """
@@ -715,6 +725,9 @@ def detect_corners(line: AILine,
         km = a + int(np.argmax(k[a:b + 1]))
         rmin = float(1.0 / max(k[km], 1e-12))
         # 转向：用弯心前后两点（各 8 点间距）行进方向的叉积符号判定
+        # ⚠ 2026-12-21 实测修正：地图坐标 (x, z) 的 z 轴向下（与屏幕 y 同向），
+        #   叉积 cross > 0 对应实际**右弯**（原代码写成 L 导致路书箭头/方向标签
+        #   与实际左右相反）。三处（自动识别/拆弯/人工标定）统一：>0 → R，否则 L。
         q0 = max(0, km - 8)
         q1 = min(line.n - 1, km)
         q2 = min(line.n - 1, km + 8)
@@ -723,7 +736,7 @@ def detect_corners(line: AILine,
         v2x = line.points[q2, 0] - line.points[q1, 0]
         v2z = line.points[q2, 2] - line.points[q1, 2]
         cross = v1x * v2z - v1z * v2x
-        direction = "L" if cross > 0 else "R"
+        direction = "R" if cross > 0 else "L"
         tdeg = float(np.degrees(np.trapezoid(k[a:b + 1], s[a:b + 1])))
 
         corners.append(Corner(
@@ -965,7 +978,7 @@ def _split_inner_corners(corners: list[Corner], line, s: np.ndarray,
                 ncp_end=float(ncp[ib]),
                 s_start=float(s[ia]), s_apex=float(s[km]), s_end=float(s[ib]),
                 radius_min=float(1.0 / max(k[km], 1e-12)),
-                direction="L" if cross > 0 else "R",
+                direction="R" if cross > 0 else "L",
                 i_start=int(ia), i_apex=int(km), i_end=int(ib),
                 turn_deg=float(np.degrees(np.trapezoid(k[ia:ib + 1],
                                                        s[ia:ib + 1]))),
@@ -1141,7 +1154,7 @@ def _corner_from_manual(line, s, k, ncp, a_ncp, b_ncp) -> Corner | None:
     return Corner(index=0, ncp_start=float(ncp[ia]), ncp_apex=float(ncp[km]),
                   ncp_end=float(ncp[ib]), s_start=float(s[ia]),
                   s_apex=float(s[km]), s_end=float(s[ib]), radius_min=rmin,
-                  direction="L" if cross > 0 else "R", i_start=ia,
+                  direction="R" if cross > 0 else "L", i_start=ia,
                   i_apex=km, i_end=ib, turn_deg=tdeg, source="manual")
 
 

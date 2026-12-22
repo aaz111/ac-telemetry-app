@@ -73,6 +73,9 @@ def selftest() -> int:
             else:
                 print(f"SELFTEST {name} OK {msg or ''}".rstrip())
         except Exception as e:
+            if _os.environ.get("DSH_DEBUG_SELFTEST"):
+                import traceback
+                traceback.print_exc()
             print(f"SELFTEST {name} FAIL: {type(e).__name__}: {e}")
             bad += 1
 
@@ -1024,6 +1027,13 @@ def selftest() -> int:
         assert d.get("press") == ["23"] * 4, "胎压不对"
         assert d.get("press_f") == [23.0] * 4, "GT 胎压原值不对"
         assert "rpm" in d and "max_rpm" in d, "缺 RPM 字段"
+        assert "rpm_pct" in d and "rpm_pct_txt" in d, "缺 RPM 百分比字段（2026-12-20）"
+        assert "turn_no_txt" in d and "turn_grade" in d and "turn_dir" in d \
+            and "turn_dist_txt" in d, "缺路书字段（2026-12-21）"
+        assert "turn_apex_dist_txt" in d and "turn_apex_dist" in d, \
+            "缺距弯心字段（2026-12-21 距离口径：入弯点/弯心）"
+        assert d.get("turn_no_txt") == "T--" and d.get("turn_dist_txt") == "--", \
+            "无弯道数据时路书字段应回退 T-- / --"
         from core.car_data import assist_level_rank
         assert "tc" in d and "abs" in d, "缺 TC/ABS 档位字段"
         # 滑移率限值→档位（低→高排序映射）：0=关；非零按车型观测值取序号
@@ -1106,6 +1116,40 @@ def selftest() -> int:
             pp = preview_pixmap(st, 120)
             assert not pp.isNull() and pp.width() == 120, "预览图生成失败"
 
+        # ⑤d 仪表显示项可配置（2026-12-20）：隐藏后绘制正常且画面有变化。
+        # 用直接 QPainter 画到 QImage（与 preview_pixmap 同路径）——grab() 在打包版里
+        # 受事件循环/暂存影响，实测两次截图相同（源码里能过、exe 里不过）。
+        from PySide6.QtGui import QImage, QPainter as _QP
+        from ui.dash_panel import H as _DH, W as _DW
+
+        def _snap(panel):
+            img = QImage(int(_DW * 2), int(_DH * 2), QImage.Format_RGB32)
+            img.fill(0xff000000)
+            pt = _QP(img)
+            pt.setRenderHint(_QP.Antialiasing, True)
+            pt.scale(2.0, 2.0)
+            panel._paint_main(pt)
+            pt.end()
+            return img
+
+        w.set_style("f1")
+        w.tick(live)
+        w.set_hidden_items([])
+        img_all = _snap(w)
+        w.set_hidden_items(["f1.speed", "f1.gear", "f1.bars"])
+        img_hide = _snap(w)
+        assert img_all != img_hide, "隐藏 F1 仪表显示项后画面没有变化"
+        assert w._vis("f1", "speed") is False and w._vis("f1", "time") is True
+        assert w._vis("gt", "speed") is True, "隐藏 f1.speed 不应影响 gt"
+        w.set_style("gt")
+        w.set_hidden_items([])
+        img_gt_all = _snap(w)
+        w.set_hidden_items(["gt.rpm", "gt.tc", "gt.fastest", "gt.bars"])
+        img_gt_hide = _snap(w)
+        assert img_gt_all != img_gt_hide, "隐藏 GT 仪表显示项后画面没有变化"
+        w.set_hidden_items([])
+        w.set_style("f1")
+
         # ⑥ LivePanel 切换
         p = LivePanel()
         p.resize(1100, 700)
@@ -1131,8 +1175,8 @@ def selftest() -> int:
                 "悬浮窗未去掉标题栏（应为无边框 FramelessWindowHint）"
             # 仪表选项栏：名字+预览图，点击切换风格（悬浮窗同步）
             assert hasattr(p, "_dash_btns"), "仪表页缺少选项栏按钮"
-            assert {"f1", "gt"} <= set(p._dash_btns.keys()), \
-                "仪表选项栏应包含 F1 与 GT"
+            assert {("f1", ""), ("gt", "")} <= set(p._dash_btns.keys()), \
+                "仪表选项栏应包含 F1 默认 与 GT 默认（键为 (style, 名称)）"
             p._on_instrument_change("gt")
             assert p.dashboard.style == "gt", "选项栏切换未生效"
             assert fw.dash.style == "gt", "悬浮窗仪表风格未同步"
@@ -1235,6 +1279,31 @@ def selftest() -> int:
         assert normalize_settings({"tabs": {"nope": False}, "prefs":
                                    {"x_mode": "bad"}}) == d0
         assert "tabs" in load_settings()
+        # 仪表显示项可配置（2026-12-20）：默认全开；可单独关；每种仪表至少留一项
+        from ui.dash_panel import DASH_ITEMS as _DASH_ITEMS
+        from ui.app_settings import hidden_dash_items as _hdi
+        assert d0["dash"] and all(v is True for v in d0["dash"].values()), \
+            "仪表显示项默认应全部开启"
+        assert set(d0["dash"]) == {f"{s}.{k}" for s, k, _ in _DASH_ITEMS}
+        d5 = set_setting(d0, "dash/f1.speed", False)
+        assert d5["dash"]["f1.speed"] is False and d0["dash"]["f1.speed"] is True
+        assert "f1.speed" in _hdi(d5) and "f1.speed" not in _hdi(d0)
+        assert d5["dash"]["gt.speed"] is True, "关闭 f1.speed 不应影响 gt.speed"
+        try:
+            set_setting(d5, "dash/gt.nope", False)
+            raise AssertionError("dash 未知键未拒绝")
+        except KeyError:
+            pass
+        only_one_dash = {"dash": {k: (k == "f1.time") for k in d0["dash"]}}
+        try:
+            set_setting(only_one_dash, "dash/f1.time", False)
+            raise AssertionError("F1 最后一个显示项被隐藏了")
+        except ValueError:
+            pass
+        assert normalize_settings({"dash": {"f1.speed": False, "bogus": False}})[
+            "dash"]["f1.speed"] is False
+        assert normalize_settings({"dash": {"f1.speed": False}})["dash"][
+            "gt.rpm"] is True
 
         # ---- 界面层：入口 / 设置页 / 各设置生效 ----
         _th.set_mode(_th.MODE_DARK)
@@ -1321,6 +1390,21 @@ def selftest() -> int:
                         "subplots/gg.gg", "subplots/delta.time",
                         "subplots/attitude.slip"):
                 w.set_setting(sid, True, persist=False)
+            # 仪表显示项（settings.dash）：App 应用设置 → LivePanel.dashboard 隐藏集
+            assert not w.live_panel.dashboard._hidden_dash, \
+                "默认不应隐藏仪表显示项"
+            assert w.set_setting("dash/f1.speed", False, persist=False), \
+                "dash 设置未生效"
+            assert "f1.speed" in w.live_panel.dashboard._hidden_dash, \
+                "dash 隐藏项未传到仪表"
+            assert w.live_panel.dashboard._vis("f1", "speed") is False
+            assert w.live_panel.dashboard._vis("f1", "time") is True
+            assert w.live_panel.dashboard._vis("gt", "speed") is True
+            w.live_panel.set_hidden_dash_items(["gt.rpm"])
+            assert "gt.rpm" in w.live_panel.dashboard._hidden_dash, \
+                "LivePanel.set_hidden_dash_items 未生效"
+            assert w.set_setting("dash/f1.speed", True, persist=False)
+            assert "f1.speed" not in w.live_panel.dashboard._hidden_dash
             # 偏好：填充 / X 轴默认
             assert w.set_setting("prefs/plot_fill", False, persist=False)
             assert w.plots._fill_enabled is False, "色块填充开关未生效"
@@ -1681,6 +1765,805 @@ def selftest() -> int:
             w.close()
         return "(版本比较/latest.json/下载SHA256/更新脚本/设置页入口 OK)"
     report("updater", _updater)
+
+    # 3d) 仪表设置编辑器 / 自定义预设（2026-12-20）
+    def _dash_layout() -> str:
+        from PySide6.QtCore import Qt as _Qt
+        from PySide6.QtGui import QImage, QPainter
+        from PySide6.QtWidgets import QApplication
+        from core import dash_layout as _dl
+        from core.dash_layout import DASH_PRESET_COMPONENTS, DEFAULT_PRESETS
+        from ui.app_settings import SECTIONS, default_settings, normalize_settings
+        from ui.dash_panel import DashPanel, _sample_preview_data
+        from ui.qt_mainwindow import App as _App
+
+        # ① 默认预设在界内、互不重叠、kind 合法
+        for _st in ("f1", "gt"):
+            _ok, _msg = _dl.validate_preset(DEFAULT_PRESETS[_st])
+            assert _ok, f"{_st} 默认预设不合法: {_msg}"
+            assert len(DEFAULT_PRESETS[_st]["cells"]) >= 15
+
+        # ② 每个预设组件模板都能放到空画布
+        for _tpl in DASH_PRESET_COMPONENTS:
+            _cells = []
+            _cell, _msg = _dl.add_component(_cells, _tpl, 0, 0)
+            assert _cell is not None, f"预设组件 {_tpl.get('label')} 放不下: {_msg}"
+            assert _dl.validate_preset({"cells": [_cell]})[0]
+
+        # ③ 重叠 / 越界拒绝；贴边不算重叠
+        _cells = [
+            {"kind": "text", "x": 10, "y": 10, "w": 50, "h": 20, "id": "a"},
+            {"kind": "text", "x": 100, "y": 10, "w": 50, "h": 20, "id": "b"},
+        ]
+        _ok, _msg = _dl.can_place(_cells, {"kind": "text", "x": 40, "y": 15,
+                                           "w": 30, "h": 20})
+        assert not _ok and "重叠" in _msg
+        _c, _msg = _dl.add_component(_cells, {"kind": "text", "w": 20, "h": 10},
+                                     45, 15)
+        assert _c is None and len(_cells) == 2, "重叠的添加未被拒绝"
+        _ok, _msg = _dl.move_cell(_cells, 0, 90, 10)
+        assert not _ok and "重叠" in _msg
+        assert _cells[0]["x"] == 10, "被拒绝的移动改动了格子"
+        _ok, _msg = _dl.resize_cell(_cells, 0, 80, 20)
+        assert _ok, f"合法缩放被拒: {_msg}"
+        _ok, _msg = _dl.resize_cell(_cells, 0, 95, 20)
+        assert not _ok, "重叠的缩放未被拒绝"
+        _ok, _ = _dl.move_cell(_cells, 1, 999, 999)
+        assert _ok and _cells[1]["x"] + _cells[1]["w"] <= _dl.W + 1e-6
+        assert not _dl.rects_overlap({"x": 0, "y": 0, "w": 10, "h": 10},
+                                     {"x": 10, "y": 0, "w": 10, "h": 10}), \
+            "贴边不应算重叠"
+
+        # ④ sanitize：非法/重叠丢弃、颜色/夹紧清洗、允许空预设
+        _p = _dl.sanitize_preset({"cells": [
+            {"kind": "text", "x": 0, "y": 0, "w": 40, "h": 20},
+            {"kind": "text", "x": 10, "y": 5, "w": 40, "h": 20},
+            {"kind": "nope", "x": 100, "y": 0, "w": 10, "h": 10},
+            {"kind": "card", "x": 100, "y": 0, "w": 40, "h": 20,
+             "fg": "bad", "bg": "#112233"},
+        ]})
+        assert _p is not None and len(_p["cells"]) == 2
+        assert _p["cells"][1]["fg"] == "#ffffff" and _p["cells"][1]["bg"] == "#112233"
+        assert _dl.sanitize_preset({"cells": []}) == {"name": "自定义预设", "cells": []}
+
+        # ⑤ 设置层 + 设置页新增「仪表设置」分类（2026-12-21：多仪表 dash_instruments）
+        _d0 = default_settings()
+        assert _d0["dash_instruments"] == {
+            "f1": {"active": "", "items": []}, "gt": {"active": "", "items": []}}
+        _d1 = normalize_settings({"dash_instruments": {"f1": {
+            "active": "我的", "items": [{"name": "我的", "cells": [
+                {"kind": "text", "x": 0, "y": 0, "w": 40, "h": 20}]}]}}})
+        assert _d1["dash_instruments"]["f1"]["active"] == "我的"
+        assert _d1["dash_instruments"]["f1"]["items"][0]["cells"][0]["kind"] == "text"
+        assert _d1["dash_instruments"]["gt"] == {"active": "", "items": []}
+        # 旧格式（dash_custom[style] = preset|None）迁移成一条自定义仪表并设为 active
+        _d2 = normalize_settings({"dash_custom": {"f1": {"name": "旧预设", "cells": [
+            {"kind": "text", "x": 0, "y": 0, "w": 40, "h": 20}]}}})
+        _f1i = _d2["dash_instruments"]["f1"]
+        assert _f1i["active"] == "旧预设" and len(_f1i["items"]) == 1 \
+            and _f1i["items"][0]["name"] == "旧预设", "旧 dash_custom 未迁移"
+        # active 指向不存在 → 回落默认；重名自动改名；空白（无组件）仪表自动丢弃（2026-12-21）
+        _one_cell = [{"kind": "text", "x": 0, "y": 0, "w": 40, "h": 20}]
+        _d3 = normalize_settings({"dash_instruments": {"f1": {
+            "active": "nope", "items": [
+                {"name": "dup", "cells": _one_cell},
+                {"name": "dup", "cells": _one_cell},
+                {"name": "空仪表", "cells": []}]}}})
+        assert _d3["dash_instruments"]["f1"]["active"] == ""
+        _d3_items = _d3["dash_instruments"]["f1"]["items"]
+        assert len(_d3_items) == 2 and len({it["name"] for it in _d3_items}) == 2, \
+            "重名应自动改名；空白（无组件）仪表应自动丢弃"
+        assert all(it["name"] != "空仪表" and it["cells"] for it in _d3_items)
+        assert ("dash", "仪表设置") in SECTIONS
+
+        # ⑥ DashPanel：自定义预设渲染生效（画面与默认不同；空预设 = 空白）
+        _app = QApplication.instance() or QApplication([])
+        _dp = DashPanel()
+        _dp._data = _sample_preview_data()
+        assert len(_dp._active_cells("f1")) == len(DEFAULT_PRESETS["f1"]["cells"])
+        _custom = [{"kind": "text", "x": 5, "y": 5, "w": 130, "h": 40,
+                    "source": "speed", "fg": "#ff0000", "size": 24}]
+        _dp.set_custom_presets({"f1": _custom})
+        assert len(_dp._active_cells("f1")) == 1
+
+        def _snap(panel):
+            img = QImage(718, 478, QImage.Format_RGB32)
+            img.fill(0xff000000)
+            pt = QPainter(img)
+            pt.setRenderHint(QPainter.Antialiasing, True)
+            pt.scale(2.0, 2.0)
+            panel._paint_main(pt)
+            pt.end()
+            return img
+
+        _img_custom = _snap(_dp)
+        _dp.set_custom_presets({"f1": None})
+        assert _img_custom != _snap(_dp), "自定义预设渲染未生效"
+        _dp.set_custom_presets({"f1": []})
+        assert _dp._active_cells("f1") == [], "空自定义预设应生效（空白画布）"
+        _dp.set_custom_presets({})
+
+        # ⑦ App：仪表集合（get/set_dash_instruments）→ 实时仪表生效；旧接口兼容
+        _w = _App()
+        try:
+            _w._suppress_state_write = True
+            _w.set_dash_custom_preset("f1", {"name": "t", "cells": _custom},
+                                      persist=False)
+            _lp = _w.live_panel
+            assert len(_lp.dashboard._active_cells("f1")) == 1
+            assert len(_lp.dashboard._active_cells("gt")) == len(
+                DEFAULT_PRESETS["gt"]["cells"])
+            assert _w.get_dash_instruments("f1")["active"] == "t"
+            assert len(_w.get_dash_instruments("f1")["items"]) == 1
+            _w.set_dash_custom_preset("f1", None, persist=False)
+            assert len(_lp.dashboard._active_cells("f1")) == len(
+                DEFAULT_PRESETS["f1"]["cells"])
+            # 旧接口 None 只切回默认，不删自定义仪表
+            assert _w.get_dash_instruments("f1")["active"] == ""
+            assert len(_w.get_dash_instruments("f1")["items"]) == 1, \
+                "切回默认不应删除自定义仪表"
+            # 清空该风格（后续编辑器测试从干净状态开始）
+            _w.set_dash_instruments("f1", {"active": "", "items": []}, persist=False)
+            _w.set_dash_instruments("gt", {"active": "", "items": []}, persist=False)
+
+            # ⓪ 实时采集页「仪表」选择栏同步自定义仪表（2026-12-21 用户反馈）
+            _lp2 = _w.live_panel
+            _custom2 = [{"kind": "text", "x": 5, "y": 5, "w": 130, "h": 40,
+                         "source": "time", "fg": "#00ff00", "size": 24}]
+            _w.set_dash_instruments("f1", {"active": "", "items": [
+                {"name": "我的F1", "cells": _custom},
+                {"name": "我的F1 2", "cells": _custom2}]}, persist=False)
+            _w.set_dash_instruments("gt", {"active": "", "items": []}, persist=False)
+            _app.processEvents()
+            _btns0 = _lp2._dash_btns
+            assert ("f1", "") in _btns0 and ("gt", "") in _btns0
+            assert ("f1", "我的F1") in _btns0 and ("f1", "我的F1 2") in _btns0, \
+                "实时采集页「仪表」栏未同步自定义仪表"
+            assert _btns0[("f1", "我的F1")].text() == "我的F1"
+            assert not _btns0[("f1", "我的F1")].icon().isNull(), \
+                "自定义仪表按钮应有预览图"
+            # 自定义仪表预览图与默认不同
+            from ui.dash_panel import preview_pixmap
+            assert preview_pixmap("f1", 140, _custom).toImage() \
+                != preview_pixmap("f1", 140).toImage(), "自定义仪表预览图与默认相同"
+            assert _btns0[("f1", "")].isChecked(), "默认应勾选 F1 默认"
+            # 点选自定义仪表 → active 写入、实时仪表格子生效、按钮勾选同步
+            _btns0[("f1", "我的F1")].click()
+            _app.processEvents()
+            assert _w.get_dash_instruments("f1")["active"] == "我的F1", \
+                "点选实时页自定义仪表未写入 active"
+            _ac = _lp2.dashboard._active_cells("f1")
+            assert len(_ac) == 1 and _ac[0].get("source") == "speed", \
+                "实时仪表格子未切到自定义仪表"
+            assert _lp2.dashboard.style == "f1"
+            assert _lp2._dash_btns[("f1", "我的F1")].isChecked(), "点选后按钮未勾选"
+            assert not _lp2._dash_btns[("f1", "")].isChecked()
+            # 第二个自定义仪表 → 实时仪表格子切到它（time）
+            _lp2._dash_btns[("f1", "我的F1 2")].click()
+            _app.processEvents()
+            assert _w.get_dash_instruments("f1")["active"] == "我的F1 2"
+            _ac2 = _lp2.dashboard._active_cells("f1")
+            assert len(_ac2) == 1 and _ac2[0].get("source") == "time", \
+                "第二个自定义仪表未生效"
+            # 点 GT 默认 → 风格切到 gt
+            _lp2._dash_btns[("gt", "")].click()
+            _app.processEvents()
+            assert _lp2.dashboard.style == "gt", "点选 GT 默认未切换风格"
+            # 还原干净状态（后续编辑器测试需要）
+            _w.set_dash_instruments("f1", {"active": "", "items": []}, persist=False)
+            _w.set_dash_instruments("gt", {"active": "", "items": []}, persist=False)
+            _lp2._on_instrument_change("f1")
+            _app.processEvents()
+
+            # ⑧ 设置页编辑器：入口 + 默认预设组件页 + 点击格子切表单 + 点空白退出
+            _w._open_settings()
+            _app.processEvents()
+            _dlg = _w._settings_dlg
+            _names = [_dlg._nav.item(i).text() for i in range(_dlg._nav.count())]
+            assert "仪表设置" in _names, "设置页缺少「仪表设置」入口"
+            _dlg._nav.setCurrentRow(_names.index("仪表设置"))
+            _app.processEvents()
+            _ed = _dlg._dash_editor
+            assert _ed is not None, "设置页未创建仪表设置编辑器"
+            _ed._pick_style("f1")
+            assert _ed.stack.currentIndex() == 0, "默认应显示预设组件页"
+            assert _ed.preset_list.count() == len(DASH_PRESET_COMPONENTS)
+            _n0 = len(_ed._cells)
+            assert _n0 == len(DEFAULT_PRESETS["f1"]["cells"])
+            # 「当前仪表」栏 = 横向滚动的按钮条：内置两个默认仪表 + 新建按钮；
+            # 不再有「仪表预设」下拉（2026-12-21 用户要求）
+            assert _ed._active == "" and len(_ed._inst_btns) == 2, "当前仪表栏应只有 F1/GT 默认两个按钮"
+            assert ("f1", "") in _ed._inst_btns and ("gt", "") in _ed._inst_btns
+            assert _ed.inst_scroll.horizontalScrollBarPolicy() == _Qt.ScrollBarAsNeeded, \
+                "当前仪表栏缺少横向滚动条"
+            assert not hasattr(_ed, "cmb_inst"), "「仪表预设」下拉应已移除"
+            assert not _ed.btn_rename.isEnabled() and not _ed.btn_del_inst.isEnabled()
+            _ed._on_selected(0)
+            assert _ed.stack.currentIndex() == 1 and _ed.lbl_kind.text().startswith("类型：")
+            assert _ed._form_rows["dist_ref"].isHidden(), "非路书格子不应显示距离口径"
+            _ed._on_selected(-1)
+            assert _ed.stack.currentIndex() == 0, "点空白应退出到预设组件页"
+
+            # 新建仪表（当前仪表栏里的按钮）：新建**空白草稿**并切过去，不写 settings
+            # （2026-12-21：仅内部有组件才保存，空白仪表自动丢弃/删除）
+            assert _ed.btn_new.text() == "新建仪表"
+            _ed._new_instrument()
+            _nm_new = _ed._active
+            assert _ed._draft_name == _nm_new and _nm_new and _ed._cells == []
+            _st = _w.get_dash_instruments("f1")
+            assert _st["active"] == "" and _st["items"] == [], \
+                "空白新仪表不应保存（仅内部有组件才保存）"
+            assert len(_ed._inst_btns) == 3 and _ed.btn_rename.isEnabled()
+            assert ("f1", _nm_new) in _ed._inst_btns, \
+                "新建仪表应作为按钮出现在「当前仪表」栏"
+            _nb = _ed._inst_btns[("f1", _nm_new)]
+            assert _nb.text() == _nm_new and _nb.isChecked(), "新仪表按钮应显示名称并被选中"
+            assert len(DEFAULT_PRESETS["f1"]["cells"]) == _n0, "新建仪表不该动内置默认预设"
+            # 实时仪表仍显示上次保存的（默认），不会被空白草稿替换
+            assert len(_w.live_panel.dashboard._active_cells("f1")) == _n0
+
+            # 草稿不加组件就切走 → 自动丢弃（不保存）；再新建一次，加入组件后才保存
+            _ed._on_instrument_clicked("f1", "")
+            assert _ed._active == "" and _ed._draft_name == ""
+            assert _w.get_dash_instruments("f1")["items"] == [], \
+                "空白草稿切走后不应保存"
+            _ed._new_instrument()
+            _nm_new = _ed._active
+            assert _nm_new and _ed._cells == [] and _ed._draft_name == _nm_new
+            # 在空白新仪表里从预设组件添加；重叠的拖放被拒绝
+            _idx_text = next(i for i, t in enumerate(DASH_PRESET_COMPONENTS)
+                             if t.get("label") == "数值")
+            assert _ed.canvas.add_first_free(_idx_text) is True, "从预设组件添加失败"
+            assert len(_ed._cells) == 1
+            # 加入第一个组件 → 草稿自动保存为正式仪表
+            _st = _w.get_dash_instruments("f1")
+            assert _st["active"] == _nm_new and len(_st["items"]) == 1, \
+                "有组件后应自动保存新仪表"
+            assert _st["items"][0]["name"] == _nm_new \
+                and len(_st["items"][0]["cells"]) == 1
+            assert _ed._draft_name == ""
+            _idx_card = next(i for i, t in enumerate(DASH_PRESET_COMPONENTS)
+                             if t.get("label") == "卡片（标题+数值）")
+            _c1 = _ed._cells[0]
+            assert _ed.canvas.add_template_at(
+                _idx_card, _c1["x"] + _c1["w"] / 2,
+                _c1["y"] + _c1["h"] / 2) is False, "重叠的拖放未被拒绝"
+            assert len(_ed._cells) == 1
+            assert _ed.canvas.add_template_at(_idx_card, 200, 100) is True
+            assert len(_ed._cells) == 2
+
+            # 选中新格子改属性：source / fg / bg；重叠的数值改位被拒绝
+            _ed._on_selected(1)
+            _ed._apply_prop("source", "time")
+            _ed._apply_prop("fg", "#ff0000")
+            _ed._apply_prop("bg", "#112233")
+            _c2 = _ed._cells[1]
+            assert _c2["source"] == "time" and _c2["fg"] == "#ff0000" \
+                and _c2["bg"] == "#112233"
+            _saved = (_w.get_dash_instruments("f1")["items"][0]).get("cells", [])
+            assert any(c.get("fg") == "#ff0000" for c in _saved), \
+                "属性修改未保存到 settings.dash_instruments"
+            _old_x = _c2["x"]
+            _ed.sp_y.setValue(int(_c1["y"]))       # 先改 Y：x 不冲突 → 合法并提交
+            _ed.sp_x.setValue(int(_c1["x"]))       # 再改 X：与第一个格子重叠 → 拒绝
+            assert _ed._cells[1]["x"] == _old_x, "重叠的位置修改未被拒绝"
+
+            # 删除格子
+            _ed._on_selected(1)
+            _ed._delete_clicked()
+            assert len(_ed._cells) == 1
+
+            # 重命名当前自定义仪表（空名/重名拒绝）
+            assert _ed._rename_instrument("我的F1") is True
+            assert _ed._active == "我的F1"
+            assert _w.get_dash_instruments("f1")["active"] == "我的F1"
+            assert _w.get_dash_instruments("f1")["items"][0]["name"] == "我的F1"
+            assert ("f1", "我的F1") in _ed._inst_btns
+            assert _ed._inst_btns[("f1", "我的F1")].isChecked()
+            assert _ed._inst_btns[("f1", "我的F1")].text() == "我的F1"
+            assert _ed._rename_instrument("   ") is False, "空名未拒绝"
+            assert _ed._active == "我的F1"
+
+            # 切回内置默认预设：不删除自定义仪表；再在预设上修改 → 自动创建新仪表、原预设不变
+            _ed._reset_default()
+            assert _ed._active == "" and len(_ed._cells) == _n0
+            assert len(_w.get_dash_instruments("f1")["items"]) == 1, \
+                "切回默认预设不应删除自定义仪表"
+            _ed._on_selected(0)
+            assert _ed._cells[0].get("fg") == "#ffffff"
+            _ed._apply_prop("fg", "#abcdef")
+            _auto_nm = _ed._active
+            assert _auto_nm and _auto_nm != "我的F1", "在预设仪表上修改应自动新建仪表"
+            assert _ed._cells[0]["fg"] == "#abcdef"
+            assert DEFAULT_PRESETS["f1"]["cells"][0].get("fg") == "#ffffff", \
+                "原内置预设被改动"
+            assert len(_w.get_dash_instruments("f1")["items"]) == 2
+            assert len(_ed._inst_btns) == 4, "按钮条应有 F1默认 + 2 个 F1 自定义 + GT默认"
+            # 改回内置默认仪表 → 仍是原始内容；切到自动创建的新仪表 → 修改还在
+            _ed._on_instrument_clicked("f1", "")
+            assert _ed._active == "" and len(_ed._cells) == _n0 \
+                and _ed._cells[0].get("fg") == "#ffffff"
+            _ed._on_instrument_clicked("f1", _auto_nm)
+            assert _ed._active == _auto_nm and _ed._cells[0]["fg"] == "#abcdef"
+            assert _ed._rename_instrument("我的F1") is False, "重名未拒绝"
+            assert _ed._active == _auto_nm
+
+            # 替换组件选项（宽偏差 ≤50 / 高偏差 ≤20，2026-12-21 用户要求）：
+            # GT 默认 P_FL 卡片 54×36 → 候选含 TC/ABS 卡 54×40、胎温卡 54×36、
+            # 卡片 70×36（宽差 16≤50）、数值 56×26（高差 10≤20）；大数字 54×80 高度差 44>20 不在
+            _gt_cells = _dl.default_preset("gt")["cells"]
+            _pfl_idx = next(i for i, cc in enumerate(_gt_cells)
+                            if cc.get("title") == "P_FL")
+            _rcands = [DASH_PRESET_COMPONENTS[i].get("label")
+                       for i in _dl.replace_candidates(_gt_cells[_pfl_idx])]
+            assert "TC 档位卡片" in _rcands and "ABS 档位卡片" in _rcands, \
+                f"替换候选不对: {_rcands}"
+            assert "胎温卡片 T_FL" in _rcands, f"胎温卡 54×36 应在候选: {_rcands}"
+            assert "卡片（标题+数值）" in _rcands, \
+                "70×36 卡片与 54×36 宽差16≤50、高差0≤20 应在候选"
+            assert "数值" in _rcands, "数值 56×26 与 54×36 高差10≤20 应在候选"
+            assert "大数字" not in _rcands, "大数字 54×80 高度差 44>20 不应在候选"
+
+            # 边界：参考 卡片 70×36，宽差 ≤50、高差 ≤20 才进候选
+            def _cand_labels(w, h):
+                return [DASH_PRESET_COMPONENTS[i].get("label")
+                        for i in _dl.replace_candidates({"kind": "x", "w": w, "h": h})]
+            assert "卡片（标题+数值）" in _cand_labels(120, 56)    # 宽差 50、高差 20（边界内）
+            assert "卡片（标题+数值）" not in _cand_labels(121, 56)  # 宽差 51 → 排除
+            assert "卡片（标题+数值）" not in _cand_labels(120, 57)  # 高差 21 → 排除
+            _ed._pick_style("gt")
+            _ed._on_selected(_pfl_idx)
+            _tc_tpl_idx = next(i for i, t in enumerate(DASH_PRESET_COMPONENTS)
+                               if t.get("label") == "TC 档位卡片")
+            assert _ed.replace_list.count() == len(
+                _dl.replace_candidates(_gt_cells[_pfl_idx]))
+            _orig_rect = {k: _ed._cells[_pfl_idx][k] for k in ("x", "y", "w", "h")}
+            assert _ed._replace_selected_with(_tc_tpl_idx) is True, "替换组件失败"
+            _newc = _ed._cells[_pfl_idx]
+            assert _newc["title"] == "TC" and _newc["source"] == "tc_txt", \
+                f"替换后组件不对: {_newc.get('kind')}/{_newc.get('title')}"
+            assert all(abs(float(_newc[k]) - float(_orig_rect[k])) < 1e-6
+                       for k in ("x", "y", "w", "h")), "替换后未保持原位置/尺寸"
+            assert _ed._active, "在 GT 预设上替换应自动创建新仪表"
+            _stg = _w.get_dash_instruments("gt")
+            assert _stg["active"] == _ed._active and len(_stg["items"]) == 1
+
+            # 删除自定义仪表（ask=False 跳过确认框）：回到内置默认
+            _ed._pick_style("f1")
+            assert _ed._delete_instrument(ask=False) is True
+            _st2 = _w.get_dash_instruments("f1")
+            assert len(_st2["items"]) == 1 and _st2["active"] == ""
+            assert _ed._active == "" and len(_ed._cells) == _n0
+
+            # 横向滚动条：仪表很多时按钮条超出视口 → 可横向滚动
+            _many = [{"name": f"仪表{i}", "cells": _one_cell}
+                     for i in range(1, 16)]
+            _w.set_dash_instruments("f1", {"active": "", "items": _many}, persist=False)
+            _ed._reload_states()
+            _app.processEvents()
+            assert _ed._inst_bar.minimumWidth() > _ed.inst_scroll.viewport().width(), \
+                "仪表很多时按钮条应超出视口（可横向滚动）"
+            assert _ed.inst_scroll.horizontalScrollBar().maximum() > 0, \
+                "当前仪表栏横向滚动条未出现"
+
+            # 切换 GT（默认预设 21 格）
+            _ed._pick_style("gt")
+            assert len(_ed._cells) == len(DEFAULT_PRESETS["gt"]["cells"])
+            _ed._pick_style("f1")
+
+            # ⑨ RPM 刻度条 F1 灯珠样式（2026-12-20 新增）
+            from ui.dash_panel import _bar_fraction, _paint_rpm_f1_cell
+            _labels = [t.get("label") for t in DASH_PRESET_COMPONENTS]
+            assert "RPM 刻度条（F1 灯珠）" in _labels \
+                and "RPM 刻度条（GT 刻度）" in _labels, "缺少 RPM 预设组件"
+            _f1tpl = next(t for t in DASH_PRESET_COMPONENTS
+                          if t.get("label") == "RPM 刻度条（F1 灯珠）")
+            assert _f1tpl["kind"] == "rpm" and _f1tpl["style"] == "f1"
+            _rc: list = []
+            _rcell, _msg = _dl.add_component(_rc, _f1tpl, 0, 0)
+            assert _rcell is not None and _rcell["style"] == "f1"
+            assert _rcell["rpm_n1"] + _rcell["rpm_n2"] + _rcell["rpm_n3"] == 8
+            assert _rcell["rpm_end1"] == 50.0 and _rcell["rpm_end2"] == 70.0
+            assert _rcell["rpm_lo"] == 0.0 and _rcell["rpm_hi"] == 100.0
+            # 灯珠数量 / 量程连续 / 形状 / 颜色 校验
+            _ok, _m = _dl.set_prop(_rc, 0, "rpm_n1", 8)      # 8+2+2=12 合法
+            assert _ok, _m
+            _ok, _m = _dl.set_prop(_rc, 0, "rpm_n2", 3)      # 13 > 12 → 拒绝
+            assert not _ok and "12" in _m and _rc[0]["rpm_n2"] == 2
+            _ok, _m = _dl.set_prop(_rc, 0, "rpm_n1", 0)      # 每段 ≥1
+            assert not _ok
+            _ok, _m = _dl.set_prop(_rc, 0, "rpm_end1", 70)   # 必须 < end2
+            assert not _ok and _rc[0]["rpm_end1"] == 50.0
+            _ok, _m = _dl.set_prop(_rc, 0, "rpm_end2", 40)   # 必须 > end1
+            assert not _ok
+            _ok, _m = _dl.set_prop(_rc, 0, "rpm_end2", 100)  # 必须 < 100
+            assert not _ok
+            _ok, _m = _dl.set_prop(_rc, 0, "rpm_end1", 30)
+            assert _ok and _rc[0]["rpm_end1"] == 30.0
+            _ok, _m = _dl.set_prop(_rc, 0, "rpm_end2", 60)
+            assert _ok and _rc[0]["rpm_end2"] == 60.0
+            _ok, _m = _dl.set_prop(_rc, 0, "rpm_shape", "square")
+            assert _ok and _rc[0]["rpm_shape"] == "square"
+            _ok, _m = _dl.set_prop(_rc, 0, "rpm_shape", "triangle")
+            assert not _ok
+            _ok, _m = _dl.set_prop(_rc, 0, "rpm_c2", "#123456")
+            assert _ok and _rc[0]["rpm_c2"] == "#123456"
+            _ok, _m = _dl.set_prop(_rc, 0, "rpm_c2", "bad")
+            assert not _ok
+            # 量程上下限不再锁死 0~100%（2026-12-21）：rpm_lo/rpm_hi 可改，三段连续，
+            # 且三段总跨度（上限 − 下限）最小 30%
+            _ok, _m = _dl.set_prop(_rc, 0, "rpm_lo", 20)      # 20<30，跨度 100-20=80 → 合法
+            assert _ok and _rc[0]["rpm_lo"] == 20.0, _m
+            _ok, _m = _dl.set_prop(_rc, 0, "rpm_hi", 90)      # 60<90，跨度 70 → 合法
+            assert _ok and _rc[0]["rpm_hi"] == 90.0, _m
+            _ok, _m = _dl.set_prop(_rc, 0, "rpm_end2", 95)    # 必须 < 上限 90 → 拒绝
+            assert not _ok and _rc[0]["rpm_end2"] == 60.0
+            _ok, _m = _dl.set_prop(_rc, 0, "rpm_end1", 25)    # 20<25<60 → 合法
+            assert _ok and _rc[0]["rpm_end1"] == 25.0, _m
+            _ok, _m = _dl.set_prop(_rc, 0, "rpm_lo", 25)      # 下限必须 < 第一段终点(25) → 拒绝
+            assert not _ok and _rc[0]["rpm_lo"] == 20.0
+            _ok, _m = _dl.set_prop(_rc, 0, "rpm_lo", 27)      # 27 ≥ 25 → 拒绝
+            assert not _ok
+            _ok, _m = _dl.set_prop(_rc, 0, "rpm_end2", 45)    # 25<45<90 → 合法
+            assert _ok and _rc[0]["rpm_end2"] == 45.0, _m
+            _ok, _m = _dl.set_prop(_rc, 0, "rpm_hi", 49)      # 49-20=29 < 30 → 拒绝
+            assert not _ok and "30" in _m and _rc[0]["rpm_hi"] == 90.0
+            _ok, _m = _dl.set_prop(_rc, 0, "rpm_hi", 50)      # 50-20=30 恰好最小跨度，45<50 → 合法
+            assert _ok and _rc[0]["rpm_hi"] == 50.0, _m
+            _ok, _m = _dl.set_prop(_rc, 0, "rpm_hi", 101)     # > 100 → 拒绝
+            assert not _ok and _rc[0]["rpm_hi"] == 50.0
+            _ok, _m = _dl.set_prop(_rc, 0, "rpm_lo", -5)      # < 0 → 拒绝
+            assert not _ok and _rc[0]["rpm_lo"] == 20.0
+            _ok, _m = _dl.set_prop(_rc, 0, "rpm_lo", 21)      # 50-21=29 < 30 → 拒绝
+            assert not _ok and _rc[0]["rpm_lo"] == 20.0
+            _ok, _m = _dl.set_prop(_rc, 0, "rpm_lo", 20.5)    # 跨度 29.5 < 30 → 拒绝
+            assert not _ok
+            _ok, _m = _dl.set_prop(_rc, 0, "rpm_hi", 50.5)    # 跨度 30.5 ≥30 且 45<50.5 → 合法
+            assert _ok and _rc[0]["rpm_hi"] == 50.5, _m
+            _ok, _m = _dl.set_prop(_rc, 0, "rpm_lo", 0)       # 回到 0 合法
+            assert _ok and _rc[0]["rpm_lo"] == 0.0, _m
+            _ok, _m = _dl.set_prop(_rc, 0, "rpm_hi", 100)     # 回到 100 合法
+            assert _ok and _rc[0]["rpm_hi"] == 100.0, _m
+            # sanitize 修复：非法量程/数量/形状/颜色 → 回默认，总数 ≤12
+            _badrpm = _dl.sanitize_preset({"cells": [{
+                "kind": "rpm", "style": "f1", "x": 0, "y": 0, "w": 107, "h": 26,
+                "rpm_end1": 80, "rpm_end2": 40, "rpm_n1": 10, "rpm_n2": 10,
+                "rpm_n3": 10, "rpm_shape": "x", "rpm_c1": "nope"}]})
+            _bc = _badrpm["cells"][0]
+            assert _bc["rpm_end1"] < _bc["rpm_end2"] \
+                and _bc["rpm_lo"] == 0.0 and _bc["rpm_hi"] == 100.0 \
+                and _bc["rpm_n1"] + _bc["rpm_n2"] + _bc["rpm_n3"] <= 12 \
+                and _bc["rpm_shape"] == "circle" \
+                and _bc["rpm_c1"] == _dl.RPM_F1_DEFAULTS["rpm_c1"]
+            # 总跨度 < 30% 的非法量程 → 回默认 0/50/70/100
+            _badrpm2 = _dl.sanitize_preset({"cells": [{
+                "kind": "rpm", "style": "f1", "x": 0, "y": 0, "w": 107, "h": 26,
+                "rpm_lo": 60, "rpm_end1": 62, "rpm_end2": 65, "rpm_hi": 70}]})
+            _bc2 = _badrpm2["cells"][0]
+            assert _bc2["rpm_lo"] == 0.0 and _bc2["rpm_hi"] == 100.0 \
+                and _bc2["rpm_end1"] == 50.0 and _bc2["rpm_end2"] == 70.0, \
+                "总跨度 <30% 的非法量程未回默认"
+            # 合法自定义上下限不被 sanitize 改回
+            _goodrpm = _dl.sanitize_preset({"cells": [{
+                "kind": "rpm", "style": "f1", "x": 0, "y": 0, "w": 107, "h": 26,
+                "rpm_lo": 20, "rpm_end1": 40, "rpm_end2": 60, "rpm_hi": 80}]})
+            _gc = _goodrpm["cells"][0]
+            assert (_gc["rpm_lo"], _gc["rpm_end1"], _gc["rpm_end2"], _gc["rpm_hi"]) \
+                == (20.0, 40.0, 60.0, 80.0), "合法自定义量程被 sanitize 还原"
+            # 进度条百分比口径：rpm_pct = 当前/最大*100（>1 按百分比）；energy_pct 仍 0~1
+            assert abs(_bar_fraction("rpm_pct", 81.25) - 0.8125) < 1e-9
+            assert abs(_bar_fraction("energy_pct", 0.62) - 0.62) < 1e-9
+            assert _bar_fraction("rpm_pct", 150.0) == 1.0
+            assert _bar_fraction("rpm_pct", None) == 0.0
+            _sd = _sample_preview_data()
+            assert abs(_sd["rpm_pct"] - 81.25) < 1e-6 and _sd["rpm_pct_txt"] == "81%"
+            # 渲染：转速 0% 与 100% 画面不同；圆形/方形不同
+            def _snap_rpm(cell, rpmv):
+                img = QImage(430, 104, QImage.Format_RGB32)
+                img.fill(0xff000000)
+                pt = QPainter(img)
+                pt.setRenderHint(QPainter.Antialiasing, True)
+                pt.scale(2.0, 2.0)
+                d2 = dict(_sample_preview_data(), rpm=rpmv, max_rpm=8000)
+                _paint_rpm_f1_cell(pt, cell, d2)
+                pt.end()
+                return img
+            _c0 = dict(_rcell, rpm_end1=50.0, rpm_end2=70.0,
+                       rpm_n1=4, rpm_n2=2, rpm_n3=2, rpm_shape="circle")
+            assert _snap_rpm(_c0, 0) != _snap_rpm(_c0, 8000), \
+                "F1 灯珠 0% 与 100% 画面相同"
+            assert _snap_rpm(_c0, 6500) != _snap_rpm(dict(_c0, rpm_shape="square"),
+                                                     6500), "圆形/方形灯珠无差别"
+            # 自定义上下限渲染：下限 20% / 上限 80% —— 低于下限全灭、达到上限全亮
+            _chr = dict(_c0, rpm_lo=20.0, rpm_hi=80.0)
+            assert _snap_rpm(_chr, 1600) == _snap_rpm(_chr, 0), "低于下限时灯珠应全灭"
+            assert _snap_rpm(_chr, 6400) == _snap_rpm(_chr, 8000), "达到上限时灯珠应全亮"
+            assert _snap_rpm(_chr, 6400) != _snap_rpm(_chr, 0), "下限 20%/上限 80% 全亮全灭无差别"
+            assert _snap_rpm(_chr, 6400) != _snap_rpm(_c0, 4000), \
+                "自定义量程与默认量程渲染相同"
+            # 编辑器：GT 默认里的 rpm 格 → 样式行可见；切 F1 → 三段行可见、文字颜色行隐藏；
+            #          数量超 12 / 非法量程被拒绝并回退
+            _gt_rpm_idx = next(i for i, cc in enumerate(
+                _dl.default_preset("gt")["cells"]) if cc["kind"] == "rpm")
+            _ed._pick_style("gt")
+            _ed._on_selected(_gt_rpm_idx)
+            assert not _ed._form_rows["rpm_style"].isHidden()
+            assert _ed.cmb_rpm_style.currentData() == "gt"
+            assert _ed._form_rows["rpm_part1"].isHidden()
+            _ed._apply_prop("style", "f1")
+            assert _ed._cells[_gt_rpm_idx]["style"] == "f1"
+            assert not _ed._form_rows["rpm_part1"].isHidden()
+            assert not _ed._form_rows["rpm_shape"].isHidden()
+            assert _ed._form_rows["fg"].isHidden(), "F1 灯珠样式不应显示文字颜色行"
+            _ed._rpm_n[1].setValue(8)       # 8+2+2=12 合法
+            assert _ed._cells[_gt_rpm_idx]["rpm_n1"] == 8
+            _ed._rpm_n[2].setValue(3)        # 13 超限 → 回退为 2
+            assert _ed._cells[_gt_rpm_idx]["rpm_n2"] == 2
+            assert "12" in _ed.lbl_form_msg.text()
+            _ed._rpm_end[1].setValue(80)     # >= end2(70) → 拒绝回退
+            assert _ed._cells[_gt_rpm_idx]["rpm_end1"] != 80
+            _ed.cmb_rpm_shape.setCurrentIndex(1)   # 方形
+            assert _ed._cells[_gt_rpm_idx]["rpm_shape"] == "square"
+            # 上下限可改（不再锁死 0~100%）：段1起点=下限、段3终点=上限可编辑；
+            # 段2/3 起点只读自动接续；上限 ≤ 第二段终点 / 下限 ≥ 第一段终点 / 跨度<30% 被拒回退
+            assert _ed._rpm_start[1].isEnabled() and _ed._rpm_end[3].isEnabled(), \
+                "下限（段1起点）与上限（段3终点）应可编辑"
+            assert not _ed._rpm_start[2].isEnabled() and not _ed._rpm_start[3].isEnabled(), \
+                "段2/3 起点应只读（自动接续上一段终点）"
+            _gd = _gt_rpm_idx
+            _ed._rpm_start[1].setValue(20)           # 下限 20%（< end1 50）合法
+            assert _ed._cells[_gd]["rpm_lo"] == 20.0
+            assert _ed._rpm_start[2].value() == int(round(_ed._cells[_gd]["rpm_end1"]))
+            _ed._rpm_end[3].setValue(90)             # 上限 90%（> end2 70）合法
+            assert _ed._cells[_gd]["rpm_hi"] == 90.0
+            _ed._rpm_end[3].setValue(60)             # 上限 ≤ 第二段终点(70) → 拒绝回退 90
+            assert _ed._cells[_gd]["rpm_hi"] == 90.0, "上限 ≤ 第二段终点应被拒绝"
+            assert _ed.lbl_form_msg.text(), "拒绝应有提示"
+            _ed._rpm_start[1].setValue(50)           # 下限 ≥ 第一段终点(50) → 拒绝回退 20
+            assert _ed._cells[_gd]["rpm_lo"] == 20.0, "下限 ≥ 第一段终点应被拒绝"
+            _ed._rpm_start[1].setValue(45)           # 45 < 50 合法（跨度 90-45=45）
+            assert _ed._cells[_gd]["rpm_lo"] == 45.0
+            _ed._rpm_end[3].setValue(74)             # 74>70 但跨度 74-45=29 <30 → 拒绝回退 90
+            assert _ed._cells[_gd]["rpm_hi"] == 90.0, "总跨度 <30% 应被拒绝"
+            assert "30" in _ed.lbl_form_msg.text()
+            _ed._rpm_end[3].setValue(75)             # 跨度 75-45=30 恰好最小 → 合法
+            assert _ed._cells[_gd]["rpm_hi"] == 75.0
+            _ed._rpm_start[1].setValue(0)            # 下限恢复 0
+            assert _ed._cells[_gd]["rpm_lo"] == 0.0
+            # 进度条组件也能用「转速百分比」：bar_h source → rpm_pct
+            _idx_bar = next(i for i, t in enumerate(DASH_PRESET_COMPONENTS)
+                            if t.get("label") == "横进度条")
+            _ed._pick_style("f1")
+            _ed._new_instrument()
+            assert _ed._cells == []
+            assert _ed.canvas.add_template_at(_idx_bar, 180, 100) is True
+            _ed._on_selected(0)
+            _ed._apply_prop("source", "rpm_pct")
+            assert _ed._cells[0]["source"] == "rpm_pct"
+
+            # ⑩ 路书格子（2026-12-21 新增；预设 120×125）
+            from types import SimpleNamespace as _NS
+            from core.corners import GRADE_COLORS
+            from ui.dash_panel import (CORNER_GRADE_COLORS as _ICOLS,
+                                       _corner_icon_spec, _paint_corner_icon,
+                                       _paint_roadbook_cell)
+            from ui.track_panel import TrackPanel as _TP
+            _rb_tpl = next(t for t in DASH_PRESET_COMPONENTS
+                           if t.get("label") == "路书")
+            assert _rb_tpl["kind"] == "roadbook" and _rb_tpl["w"] == 120 \
+                and _rb_tpl["h"] == 125, "路书预设组件应为 120×125"
+            assert "roadbook" in _dl.KINDS and _dl.KIND_LABELS.get("roadbook") == "路书"
+            _rbc: list = []
+            _rbcell, _m = _dl.add_component(_rbc, _rb_tpl, 10.0, 20.0)
+            assert _rbcell is not None and _rbcell["w"] == 120 and _rbcell["h"] == 125
+            assert _rbcell["border"] == "#ffffff" and _rbcell["fg2"] == "#5ac8fa"
+            assert _rbcell.get("dist_ref") == "entry", "路书距离口径默认应为入弯点"
+            assert _dl.validate_preset({"cells": [_rbcell]})[0]
+            # 数据字段：弯号 / 类型 / 方向 / 距离（文字 + 数字）均可被 text 格子显示
+            _fkeys = {k for k, _ in _dl.DASH_DATA_FIELDS}
+            for _k in ("turn_no_txt", "turn_grade_name", "turn_dir",
+                       "turn_dist_txt", "turn_dist",
+                       "turn_apex_dist_txt", "turn_apex_dist"):
+                assert _k in _fkeys, f"缺路书数据字段 {_k}"
+            _sd = _sample_preview_data()
+            assert _sd["turn_no_txt"] == "T14" and _sd["turn_dir"] == "R" \
+                and _sd["turn_grade"] == "slow" and _sd["turn_dist_txt"] == "85 m"
+            assert _sd["turn_apex_dist_txt"] == "112 m", "样例缺距弯心距离"
+            # 距离口径属性：entry（入弯点）/ apex（弯心）可切换，其它值拒绝
+            _rc2 = [dict(_rbcell)]
+            _ok, _m = _dl.set_prop(_rc2, 0, "dist_ref", "apex")
+            assert _ok and _rc2[0]["dist_ref"] == "apex", _m
+            _ok, _m = _dl.set_prop(_rc2, 0, "dist_ref", "exit")
+            assert not _ok and _rc2[0]["dist_ref"] == "apex", "非法距离口径应被拒绝"
+            _ok, _m = _dl.set_prop(_rc2, 0, "dist_ref", "entry")
+            assert _ok and _rc2[0]["dist_ref"] == "entry", _m
+            # 颜色规则与赛道地图弯道色同源；五种弯型各一套右弯图标
+            assert _ICOLS == GRADE_COLORS == _TP.CORNER_COLORS, \
+                "路书图标颜色须与赛道地图弯道颜色一致"
+            for _g in GRADE_COLORS:
+                assert _corner_icon_spec(_g) is not None, f"缺弯型图标 {_g}"
+            assert _corner_icon_spec("") is None
+            # 渲染：不同弯型 / 左右弯 / 弯号 / 距离 → 画面不同
+
+            def _rb_img(cell, d2):
+                im = QImage(120, 125, QImage.Format_RGB32)
+                im.fill(0xff101014)
+                pt = QPainter(im)
+                pt.setRenderHint(QPainter.Antialiasing, True)
+                _paint_roadbook_cell(pt, cell, d2)
+                pt.end()
+                return im
+
+            _rb_c = {"kind": "roadbook", "x": 0, "y": 0, "w": 120, "h": 125,
+                     "fg": "#ffffff", "fg2": "#5ac8fa", "border": "#ffffff",
+                     "bg": ""}
+            _d0r = dict(_sample_preview_data())
+            _img_r = _rb_img(_rb_c, _d0r)
+            assert _img_r != _rb_img(_rb_c, dict(_d0r, turn_dir="L")), \
+                "左弯应镜像出不同图标"
+            for _g2, _lab in (("hairpin", "发夹弯"), ("medium", "中速弯"),
+                              ("fast", "高速弯"), ("sweeper", "高速缓弯")):
+                assert _img_r != _rb_img(_rb_c, dict(_d0r, turn_grade=_g2)), \
+                    f"不同弯型（{_lab}）图标应不同"
+            assert _img_r != _rb_img(_rb_c, dict(_d0r, turn_no_txt="T7")), \
+                "弯号变化应反映到画面"
+            assert _img_r != _rb_img(_rb_c, dict(_d0r, turn_dist_txt="200 m")), \
+                "距离变化应反映到画面"
+            # 距离口径（2026-12-21）：选「弯心」应显示 turn_apex_dist_txt
+            _img_apex = _rb_img(dict(_rb_c, dist_ref="apex"), _d0r)
+            assert _img_apex != _img_r, "距离口径切到弯心后画面未变"
+            assert _img_apex == _rb_img(dict(_rb_c, dist_ref="entry"),
+                                        dict(_d0r, turn_dist_txt="112 m")), \
+                "弯心口径应渲染 turn_apex_dist_txt"
+            # 左弯 = 右弯图标水平镜像（只生成右弯一套 → 左弯镜像）
+            _sir = QImage(160, 160, QImage.Format_RGB32)
+            _sir.fill(0xff101014)
+            _sil = QImage(160, 160, QImage.Format_RGB32)
+            _sil.fill(0xff101014)
+            _pir = QPainter(_sir)
+            _pir.setRenderHint(QPainter.Antialiasing, True)
+            _paint_corner_icon(_pir, "slow", "R", 80, 80, 130)
+            _pir.end()
+            _pil = QPainter(_sil)
+            _pil.setRenderHint(QPainter.Antialiasing, True)
+            _paint_corner_icon(_pil, "slow", "L", 80, 80, 130)
+            _pil.end()
+            assert _sir != _sil, "左右弯图标应不同"
+            _flip = _sir.mirrored(True, False)
+            _diffpx = sum(1 for _y in range(160) for _x in range(160)
+                          if _flip.pixel(_x, _y) != _sil.pixel(_x, _y))
+            assert _diffpx < 160 * 160 * 0.01, \
+                f"左弯图标与右弯镜像差 {_diffpx} 像素（应几乎完全镜像）"
+            # 数据：_turn_info（当前/下一个弯、进弯点距离、弯内=0、绕圈）
+            _dp2 = DashPanel()
+            assert _dp2._turn_info(0.1)["turn_no_txt"] == "T--", "无弯道数据应回退 T--"
+            _cs = [
+                _NS(index=3, ncp_start=0.10, ncp_apex=0.12, ncp_end=0.15,
+                    s_start=500.0, s_apex=600.0, s_end=750.0, direction="L",
+                    grade="slow", grade_name="慢速弯", radius_min=80.0,
+                    contains=lambda n, pad=0.0, a=0.10, b=0.15: a <= n <= b),
+                _NS(index=4, ncp_start=0.30, ncp_apex=0.32, ncp_end=0.35,
+                    s_start=1500.0, s_apex=1600.0, s_end=1750.0, direction="R",
+                    grade="hairpin", grade_name="发夹弯", radius_min=30.0,
+                    contains=lambda n, pad=0.0, a=0.30, b=0.35: a <= n <= b),
+            ]
+            _dp2._corners = _cs
+            _dp2._lap_len = 5000.0
+            _t3 = _dp2._turn_info(0.05)     # 进弯前：目标 T3，250 m，左弯慢速弯
+            assert _t3["turn_no"] == 3 and _t3["turn_no_txt"] == "T3" \
+                and _t3["turn_grade"] == "slow" and _t3["turn_grade_name"] == "慢速弯" \
+                and _t3["turn_dir"] == "L" and abs(_t3["turn_dist"] - 250.0) < 1e-6 \
+                and _t3["turn_dist_txt"] == "250 m", _t3
+            _t3b = _dp2._turn_info(0.12)    # 弯内：距离 0
+            assert _t3b["turn_no_txt"] == "T3" and _t3b["turn_dist"] == 0.0 \
+                and _t3b["turn_dist_txt"] == "0 m", _t3b
+            _t4 = _dp2._turn_info(0.25)     # 下一个 T4：250 m，右弯发夹弯
+            assert _t4["turn_no_txt"] == "T4" and _t4["turn_grade"] == "hairpin" \
+                and _t4["turn_grade_name"] == "发夹弯" and _t4["turn_dir"] == "R" \
+                and _t4["turn_dist_txt"] == "250 m", _t4
+            _t3c = _dp2._turn_info(0.90)    # 绕圈：下一弯 T3 → 1.00 km
+            assert _t3c["turn_no_txt"] == "T3" and _t3c["turn_dist_txt"] == "1.00 km", _t3c
+            # 距离口径 = 弯心（apex，2026-12-21 用户要求）
+            _t3a = _dp2._turn_info(0.05, "apex")   # 进弯前到弯心：600-250=350 m
+            assert _t3a["turn_dist_txt"] == "350 m" and _t3a["turn_no_txt"] == "T3", _t3a
+            _t3ap = _dp2._turn_info(0.12, "apex")  # 弯内恰在弯心（0.12*5000=600）→ 0 m
+            assert _t3ap["turn_dist"] == 0.0 and _t3ap["turn_dist_txt"] == "0 m", _t3ap
+            _t3past = _dp2._turn_info(0.135, "apex")  # 弯内已过弯心 → 切到下一个 T4 弯心
+            assert _t3past["turn_no_txt"] == "T4" \
+                and _t3past["turn_dist_txt"] == "925 m", _t3past
+            _t4a = _dp2._turn_info(0.25, "apex")   # 到 T4 弯心：1600-1250=350 m
+            assert _t4a["turn_dist_txt"] == "350 m" and _t4a["turn_no_txt"] == "T4", _t4a
+            # 经过弯心就切下一个弯（2026-12-21 用户要求）
+            _t3p = _dp2._turn_info(0.135)   # 在 T3 弯内但已过弯心(0.12) → 显示下一个 T4
+            assert _t3p["turn_no_txt"] == "T4" and _t3p["turn_grade"] == "hairpin" \
+                and _t3p["turn_dir"] == "R", _t3p
+            assert _t3p["turn_dist_txt"] == "825 m" and _t3p["turn_dist"] == 825.0, _t3p
+            _t3pa = _dp2._turn_info(0.135, "apex")   # 到 T4 弯心：1600-675=925 m
+            assert _t3pa["turn_dist_txt"] == "925 m", _t3pa
+            # 弯号文本（corner 字段）同口径
+            assert _dp2._corner_text(0.05) == "T3"
+            assert _dp2._corner_text(0.12) == "T3", "恰在弯心仍显示当前弯"
+            assert _dp2._corner_text(0.125) == "T4", "过了弯心应切到下一个弯"
+            assert _dp2._corner_text(0.14) == "T4"
+            assert _dp2._corner_text(0.90) == "T3", "圈尾出弯后下一弯回绕 T3"
+            # 最后一个弯过弯心 → 回绕下一圈第一个弯（T3）
+            _t3wrap = _dp2._turn_info(0.33, "entry")
+            assert _t3wrap["turn_no_txt"] == "T3", _t3wrap
+            assert _t3wrap["turn_dist_txt"] == "3.85 km", _t3wrap
+            _t3wrapa = _dp2._turn_info(0.33, "apex")
+            assert _t3wrapa["turn_no_txt"] == "T3" \
+                and _t3wrapa["turn_dist_txt"] == "3.95 km", _t3wrapa
+            _dp2._corners = []
+            assert _dp2._turn_info(0.5)["turn_dist_txt"] == "--"
+            assert _dp2._corner_text(0.5) == "T--"
+
+            # ⑪ 路书：编辑器可添加（120×125）并显示对应设置项
+            _rb_idx = next(i for i, t in enumerate(DASH_PRESET_COMPONENTS)
+                           if t.get("label") == "路书")
+            _ed._new_instrument()
+            assert _ed._cells == []
+            assert _ed.canvas.add_template_at(_rb_idx, 60, 62) is True, "路书格子添加失败"
+            assert len(_ed._cells) == 1 and _ed._cells[0]["kind"] == "roadbook"
+            _rbc1 = _ed._cells[0]
+            assert _rbc1["w"] == 120 and _rbc1["h"] == 125, "路书格子应 120×125"
+            _ed._on_selected(0)
+            assert _ed.stack.currentIndex() == 1
+            assert "路书" in _ed.lbl_kind.text()
+            assert not _ed._form_rows["fg"].isHidden()
+            assert not _ed._form_rows["fg2"].isHidden(), "路书应可设距离文字颜色（次色）"
+            assert not _ed._form_rows["border"].isHidden(), "路书应可设边框颜色"
+            assert not _ed._form_rows["bg"].isHidden()
+            assert _ed._form_rows["source"].isHidden() and _ed._form_rows["size"].isHidden()
+            _ed._apply_prop("fg2", "#ffcc00")
+            assert _ed._cells[0]["fg2"] == "#ffcc00"
+            # 距离口径：路书格子显示「距离口径」下拉，可切入弯点/弯心
+            assert not _ed._form_rows["dist_ref"].isHidden(), "路书应显示距离口径选项"
+            assert _ed.cmb_dist_ref.currentData() == "entry"
+            _ed.cmb_dist_ref.setCurrentIndex(1)      # 弯心
+            assert _ed._cells[0]["dist_ref"] == "apex", "切到弯心口径未保存"
+            _ed.cmb_dist_ref.setCurrentIndex(0)      # 回入弯点
+            assert _ed._cells[0]["dist_ref"] == "entry"
+
+            # 空白仪表不保存 / 自动删除（2026-12-21 用户要求：仅内部有组件才保存）
+            _ed._on_instrument_clicked("f1", "")
+            assert _ed._active == "" and len(_ed._cells) == _n0
+            _n_items_before = len(_w.get_dash_instruments("f1")["items"])
+            _ed._new_instrument()
+            _draft_nm = _ed._active
+            assert _ed._cells == [] and _ed._draft_name == _draft_nm
+            assert all(it["name"] != _draft_nm
+                       for it in _w.get_dash_instruments("f1")["items"]), \
+                "空白新仪表不应立即保存"
+            # 未加组件就切走 → 草稿自动丢弃，items 数量不变
+            _ed._on_instrument_clicked("f1", "")
+            assert _ed._active == "" and _ed._draft_name == ""
+            assert len(_w.get_dash_instruments("f1")["items"]) == _n_items_before, \
+                "空白草稿切走后未被丢弃"
+            # 加入组件后才保存；删掉唯一组件 → 自动删除并回默认
+            _ed._new_instrument()
+            _draft2 = _ed._active
+            assert _ed.canvas.add_template_at(_idx_text, 40, 20) is True
+            _st_saved = _w.get_dash_instruments("f1")
+            assert any(it["name"] == _draft2 and len(it["cells"]) == 1
+                       for it in _st_saved["items"]), "有组件后应保存新仪表"
+            assert _st_saved["active"] == _draft2
+            _ed._on_selected(0)
+            assert _ed.stack.currentIndex() == 1
+            _ed._delete_clicked()   # 删掉唯一组件 → 仪表变空
+            assert _ed._active == "" and len(_ed._cells) == _n0, \
+                "仪表无组件应自动删除并切回默认"
+            assert all(it["name"] != _draft2
+                       for it in _w.get_dash_instruments("f1")["items"]), \
+                "空仪表未自动删除"
+            assert len(_w.get_dash_instruments("f1")["items"]) == _n_items_before, \
+                "自动删除后 items 数量不对"
+            _dlg.close()
+        finally:
+            _w._suppress_state_write = False
+            _w.close()
+        return ("(默认预设合法/模板可放/重叠越界拒绝/sanitize/设置页入口+两栏编辑器/"
+                "拖放添加/属性修改保存/重叠改位拒绝/恢复默认/GT 切换 OK)")
+    report("dash_layout", _dash_layout)
 
     # 3b) 赛道图：鼠标悬停数据 + 人工弯道标定（2026-12-19）
     def _track_hover_calib() -> str:

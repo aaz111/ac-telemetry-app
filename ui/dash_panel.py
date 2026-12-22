@@ -37,17 +37,21 @@ F1 风格 HUD 仪表（2026-12-18 新增）。
 """
 from __future__ import annotations
 
+import math
 import time
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import (QColor, QFont, QPainter, QPainterPath, QPolygonF,
+                           QPen, QPixmap)
 from PySide6.QtWidgets import QMenu, QVBoxLayout, QWidget
 
 from ui.common import gear_text
 from ui.theme import C
 from core.car_data import assist_level_rank, car_gear_count, car_max_kj_per_lap
+from core.corners import GRADE_COLORS as CORNER_GRADE_COLORS
+from core.dash_layout import DEFAULT_PRESETS, sanitize_preset
 
 # 仪表的固定配色（参考图是黑底，主题切换不改它）
 W, H = 359.0, 239.0
@@ -81,6 +85,46 @@ FONT = "Bahnschrift"
 
 LOADING_SECONDS = 1.6
 PARAM_DISPLAY_SECONDS = 1.0
+
+# ---------------------------------------------------------------- 可配置显示项
+# 两个仪表各自可开关的显示元素（2026-12-20 新增：仪表显示内容可配置）。
+# key 与 _paint_main_f1 / _paint_main_gt 里的 `self._vis(style, key)` 判断一一
+# 对应；默认全显示。配置存在 records/ui_state.json 的 settings.dash（键形如
+# "f1.speed" / "gt.rpm"；设成 false 即隐藏该项），改完重启程序生效。
+# 用户要求先不做设置页按钮 —— 所以 ui/app_settings.py 只往设置表/默认值/
+# 校验里加了 dash，没有在设置页加任何控件；以后要加 UI 直接遍历这张表即可。
+DASH_ITEMS = [
+    ("f1", "speed", "速度"),
+    ("f1", "time", "计时"),
+    ("f1", "gap", "差距"),
+    ("f1", "energy", "可用电量（左条 + 百分比）"),
+    ("f1", "battery", "电池电量（右条 + 百分比）"),
+    ("f1", "corner", "弯道"),
+    ("f1", "lap", "圈数"),
+    ("f1", "rc", "能量回收 RC"),
+    ("f1", "bb", "刹车比 BB"),
+    ("f1", "ers", "ERS 档位"),
+    ("f1", "eb", "引擎制动 EB"),
+    ("f1", "gear", "挡位表 + 当前挡位"),
+    ("f1", "drs", "DRS"),
+    ("f1", "tyres", "四轮胎温 / 胎压"),
+    ("f1", "bars", "mini / sector 条"),
+    ("gt", "turn", "TURN 弯道"),
+    ("gt", "rpm", "RPM 刻度条"),
+    ("gt", "lap", "LAP 圈数"),
+    ("gt", "speed", "SPEED 速度"),
+    ("gt", "press", "四轮胎压 P_xx"),
+    ("gt", "temp", "四轮胎温 T_xx"),
+    ("gt", "gear", "中央挡位"),
+    ("gt", "bb", "BB"),
+    ("gt", "eb", "EB"),
+    ("gt", "tc", "TC 档位"),
+    ("gt", "abs", "ABS 档位"),
+    ("gt", "fastest", "FASTEST LAP"),
+    ("gt", "diff", "DIFF"),
+    ("gt", "predicted", "PREDICTED LAP"),
+    ("gt", "bars", "mini / sector 条"),
+]
 
 
 # ---------------------------------------------------------------- 渲染辅助
@@ -170,11 +214,419 @@ def _gt_card(p: QPainter, x, y, w, h, title: str, value: str, *,
         _text(p, (x, y, w, h), value, fg, value_size)
 
 
+def _qcol(s, default=None):
+    """'#rrggbb' → QColor；空/非法 → default。"""
+    if isinstance(s, QColor):
+        return s
+    if isinstance(s, str) and len(s) == 7 and s.startswith("#"):
+        c = QColor(s)
+        if c.isValid():
+            return c
+    return default
+
+
+def _cell_text_value(d: dict, source: str) -> str:
+    """格子显示数据：从 _data 里取 source 对应的显示文本（缺 → '--'）。"""
+    v = d.get(source) if source else None
+    if v is None:
+        return "--"
+    if isinstance(v, float):
+        return f"{v:g}"
+    return str(v)
+
+
+def _paint_rpm_cell(p: QPainter, d: dict, x0: float, y0: float, w: float,
+                    fg: QColor) -> None:
+    """GT 风格 RPM 刻度 + 分段进度条（原 _paint_gt_rpm 的数据化版本：x0/y0/w 来自格子）。"""
+    x1 = x0 + w
+    rpm = float(d.get("rpm", 0) or 0)
+    mx = float(d.get("max_rpm", 0) or 0) or 8000.0
+    if mx <= 10000:
+        step = 1000.0
+    elif mx <= 14000:
+        step = 2000.0
+    else:
+        step = 3000.0
+    _text(p, (x0 - 10.0, y0, 20.0, 14.0), "RPM", fg, 8)
+    top = int(np.ceil(mx / step)) * step
+    k = int(round(top / step))
+    for i in range(1, k + 1):
+        val = i * step
+        if val > mx * 1.02:
+            break
+        tx = x0 + w * (val / mx)
+        if tx - 6.0 < x0 + 11.0:
+            continue
+        col = COL_RED if val >= mx * 0.85 else fg
+        _text(p, (tx - 6.0, y0, 12.0, 14.0), f"{int(round(val / 1000))}", col, 8)
+    by0, bh = y0 + 16.0, 10.0
+    _rect(p, x0, by0, w, bh, QColor(40, 40, 46), radius=1)
+    frac = max(0.0, min(1.0, rpm / mx))
+    nseg = 20
+    seg_w = w / nseg
+    lit = int(round(frac * nseg))
+    for i in range(nseg):
+        c = COL_GT_AMBER if i < lit else QColor(72, 72, 80)
+        _rect(p, x0 + i * seg_w + 0.5, by0 + 1.0, seg_w - 1.0, bh - 2.0, c)
+    px = x0 + frac * w
+    _rect(p, max(x0, min(x1 - 5.0, px - 2.5)), by0, 5.0, bh, COL_WHITE)
+
+
+def _bar_fraction(source: str, value) -> float:
+    """进度条填充分数（0~1）：energy_pct / batt_pct 本身已是 0~1 比例；
+    其它数值字段按百分比 0~100 处理（如 rpm_pct = 当前转速/最大转速*100）。
+    """
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    frac = f if source in ("energy_pct", "batt_pct") else f / 100.0
+    return max(0.0, min(1.0, frac))
+
+
+def _paint_rpm_f1_cell(p: QPainter, cell: dict, d: dict) -> None:
+    """F1 样式 RPM 刻度条（2026-12-20 新增）：不显示任何文字，只用灯珠表示转速。
+
+    - 转速百分比 pct = rpm / max_rpm * 100（与进度条同口径）
+    - 灯珠分三段：量程连续 rpm_lo → rpm_end1 → rpm_end2 → rpm_hi（%），各自颜色/灯珠数；
+      上下限 rpm_lo/rpm_hi 可改（不再锁死 0~100），总跨度 rpm_hi − rpm_lo ≥ 30%
+    - 每段 n 颗、量程 [s, e]：第 j 颗（1..n）在 pct >= s + (e-s)*j/n 时点亮
+      （pct < 下限时全灭，pct ≥ 上限时全亮）
+    - 灯珠形状 circle（圆形）/ square（方形）；未亮颜色用格子底色 bg（缺省深灰）
+    """
+    x = float(cell.get("x", 0) or 0)
+    y = float(cell.get("y", 0) or 0)
+    w = float(cell.get("w", 0) or 0)
+    h = float(cell.get("h", 0) or 0)
+    if w <= 0 or h <= 0:
+        return
+    try:
+        rpm = float(d.get("rpm", 0) or 0)
+        mx = float(d.get("max_rpm", 0) or 0)
+        pct = max(0.0, min(100.0, rpm / mx * 100.0)) if mx > 0 else 0.0
+    except (TypeError, ValueError):
+        pct = 0.0
+    def _f(key: str, dflt: float) -> float:
+        v = cell.get(key)
+        try:
+            return float(v) if v is not None else dflt
+        except (TypeError, ValueError):
+            return dflt
+
+    lo = _f("rpm_lo", 0.0)
+    hi = _f("rpm_hi", 100.0)
+    e1 = _f("rpm_end1", 50.0)
+    e2 = _f("rpm_end2", 70.0)
+    if not (0.0 <= lo < e1 < e2 < hi <= 100.0):
+        lo, e1, e2, hi = 0.0, 50.0, 70.0, 100.0
+    ranges = [(lo, e1), (e1, e2), (e2, hi)]
+    counts = [int(cell.get(f"rpm_n{k}", 0) or 0) for k in (1, 2, 3)]
+    counts = [max(1, min(10, n)) for n in counts]
+    if not (3 <= sum(counts) <= 12):
+        counts = [4, 2, 2]
+    colors = [_qcol(cell.get(f"rpm_c{k}"), COL_WHITE) or COL_WHITE
+              for k in (1, 2, 3)]
+    off = _qcol(cell.get("bg") or "", QColor(58, 60, 68)) or QColor(58, 60, 68)
+    total = sum(counts)
+    slot = w / float(total)
+    dsize = min(h * 0.86, slot * 0.78)
+    cy = y + h / 2.0
+    square = str(cell.get("rpm_shape") or "circle") == "square"
+    idx = 0
+    p.setPen(Qt.NoPen)
+    for (s0, s1), n, col in zip(ranges, counts, colors):
+        for j in range(n):
+            cx = x + (idx + 0.5) * slot
+            thr = s0 + (s1 - s0) * (j + 1) / float(n)
+            p.setBrush(col if pct >= thr - 1e-9 else off)
+            rect = QRectF(cx - dsize / 2.0, cy - dsize / 2.0, dsize, dsize)
+            if square:
+                p.drawRoundedRect(rect, dsize * 0.12, dsize * 0.12)
+            else:
+                p.drawEllipse(rect)
+            idx += 1
+
+
+# ---------------------------------------------------------------- 路书（2026-12-21）
+# 弯道类型图标：只生成一套「右弯」矢量路径（单位坐标 0..1，y 向下），左弯绘制时水平
+# 镜像；颜色取 core.corners.GRADE_COLORS（与赛道地图弯道叠加层同一套颜色规则）。
+_CORNER_ICON_CACHE: dict = {}
+
+
+def _corner_icon_spec(grade: str):
+    """弯道类型图标（右弯规范版）：返回 (QPainterPath, 箭头尖 (x,y), 方向 (dx,dy))。"""
+    g = str(grade or "")
+    if g in _CORNER_ICON_CACHE:
+        return _CORNER_ICON_CACHE[g]
+    path = QPainterPath()
+    if g == "hairpin":          # 发夹弯：U 形回头，箭头向下
+        path.moveTo(0.30, 0.94)
+        path.lineTo(0.30, 0.44)
+        path.cubicTo(0.30, 0.12, 0.72, 0.12, 0.72, 0.44)
+        path.lineTo(0.72, 0.62)
+        spec = (path, (0.72, 0.76), (0.0, 1.0))
+    elif g == "slow":           # 慢速弯：近 90° 急右转
+        path.moveTo(0.30, 0.94)
+        path.lineTo(0.30, 0.50)
+        path.cubicTo(0.30, 0.36, 0.40, 0.29, 0.54, 0.29)
+        path.lineTo(0.66, 0.29)
+        spec = (path, (0.82, 0.29), (1.0, 0.0))
+    elif g == "medium":         # 中速弯：中等弧度的右弯
+        path.moveTo(0.32, 0.94)
+        path.cubicTo(0.32, 0.56, 0.44, 0.38, 0.68, 0.31)
+        spec = (path, (0.84, 0.28), (0.94, -0.34))
+    elif g == "fast":           # 高速弯：较缓的右弯
+        path.moveTo(0.24, 0.92)
+        path.cubicTo(0.26, 0.58, 0.42, 0.36, 0.72, 0.30)
+        spec = (path, (0.86, 0.28), (1.0, -0.20))
+    elif g == "sweeper":        # 高速缓弯：又长又平的弧线
+        path.moveTo(0.10, 0.84)
+        path.cubicTo(0.20, 0.46, 0.48, 0.32, 0.84, 0.32)
+        spec = (path, (0.94, 0.32), (1.0, 0.0))
+    else:
+        spec = None
+    _CORNER_ICON_CACHE[g] = spec
+    return spec
+
+
+def _corner_arrow(tip, dirv) -> QPolygonF:
+    """箭头三角形（单位坐标）：尖在 tip，方向 dirv。"""
+    dx, dy = dirv
+    ln = math.hypot(dx, dy) or 1.0
+    dx, dy = dx / ln, dy / ln
+    px, py = -dy, dx
+    alen, half = 0.30, 0.17
+    bx = tip[0] - dx * alen
+    by = tip[1] - dy * alen
+    return QPolygonF([
+        QPointF(tip[0] + dx * 0.05, tip[1] + dy * 0.05),
+        QPointF(bx + px * half, by + py * half),
+        QPointF(bx - px * half, by - py * half),
+    ])
+
+
+def _paint_corner_icon(p: QPainter, grade: str, direction: str,
+                       cx: float, cy: float, size: float, color=None) -> None:
+    """画弯道类型图标：只生成右弯一套，左弯（direction == "L"）水平镜像。
+
+    颜色同赛道地图弯道色（core.corners.GRADE_COLORS[grade]）。
+    """
+    if size <= 3.0:
+        return
+    spec = _corner_icon_spec(grade)
+    if spec is None:
+        return
+    path, tip, dirv = spec
+    col_s = color or CORNER_GRADE_COLORS.get(str(grade or ""), "#ffcc00")
+    col = _qcol(col_s, QColor("#ffcc00")) or QColor("#ffcc00")
+    p.save()
+    p.translate(cx, cy)
+    if str(direction or "R").strip().upper() == "L":
+        p.scale(-1.0, 1.0)             # 左弯 = 右弯图标的镜像（不另生成一套）
+    p.scale(size, size)
+    p.translate(-0.5, -0.5)
+    pen = QPen(col)
+    pen.setWidthF(0.115)
+    pen.setCapStyle(Qt.RoundCap)
+    pen.setJoinStyle(Qt.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.NoBrush)
+    p.drawPath(path)
+    p.setPen(Qt.NoPen)
+    p.setBrush(col)
+    p.drawPolygon(_corner_arrow(tip, dirv))
+    p.restore()
+
+
+def _paint_roadbook_cell(p: QPainter, cell: dict, d: dict) -> None:
+    """路书格子（2026-12-21 用户要求；模板 120×125）：
+    上 = 弯道类型图标（按 grade 分型、只生成右弯一套、左弯镜像、颜色同赛道地图弯道色），
+    中 = 弯号（如 T14），白色分隔线，下 = 距弯道距离（如 85 m）。"""
+    x = float(cell.get("x", 0) or 0)
+    y = float(cell.get("y", 0) or 0)
+    w = float(cell.get("w", 0) or 0)
+    h = float(cell.get("h", 0) or 0)
+    if w <= 0 or h <= 0:
+        return
+    fg = _qcol(cell.get("fg"), COL_WHITE) or COL_WHITE
+    fg2 = _qcol(cell.get("fg2"), QColor("#5ac8fa")) or QColor("#5ac8fa")
+    bg_s = str(cell.get("bg") or "")
+    if bg_s:
+        bg = _qcol(bg_s)
+        if bg is not None:
+            _rect(p, x, y, w, h, bg)
+    border_s = str(cell.get("border") or "#ffffff")
+    bcol = _qcol(border_s, COL_WHITE) or COL_WHITE
+    _rect(p, x + 0.75, y + 0.75, max(0.0, w - 1.5), max(0.0, h - 1.5),
+          bcol, outline=True, width=1.5)
+    pad = max(2.0, min(w, h) * 0.035)
+    ix, iy = x + pad, y + pad
+    iw, ih = max(1.0, w - 2.0 * pad), max(1.0, h - 2.0 * pad)
+    # ① 上：弯道类型图标（上部约 50%）
+    icon_band = ih * 0.50
+    isz = min(iw * 0.72, icon_band * 0.96)
+    icx = ix + iw / 2.0
+    icy = iy + icon_band / 2.0 + ih * 0.015
+    grade = str(d.get("turn_grade") or "")
+    if grade in CORNER_GRADE_COLORS:
+        _paint_corner_icon(p, grade, str(d.get("turn_dir") or "R"), icx, icy, isz)
+    else:
+        _text(p, (ix, iy, iw, icon_band), "--", fg2,
+              max(8.0, min(ih * 0.16, w * 0.28)))
+    # ② 中：弯号（如 T14）
+    no_y = iy + ih * 0.53
+    no_h = ih * 0.20
+    no_txt = str(d.get("turn_no_txt") or "--")
+    no_size = max(8.0, min(no_h * 0.86, w * 0.36))
+    _text(p, (ix, no_y, iw, no_h), no_txt, fg, no_size, bold=True)
+    # ③ 白色分隔线
+    ly = iy + ih * 0.755
+    _line(p, ix + iw * 0.06, ly, ix + iw * 0.94, ly, fg,
+          max(1.0, min(w, h) * 0.014))
+    # ④ 下：距弯道距离（如 85 m）
+    dy0 = iy + ih * 0.78
+    dh = ih * 0.18
+    # 距离口径（2026-12-21）：入弯点（默认，turn_dist_txt）/ 弯心（turn_apex_dist_txt）
+    if str(cell.get("dist_ref") or "entry") == "apex":
+        dtxt = str(d.get("turn_apex_dist_txt") or "--")
+    else:
+        dtxt = str(d.get("turn_dist_txt") or "--")
+    dsize = max(8.0, min(dh * 0.82, w * 0.28))
+    _text(p, (ix, dy0, iw, dh), dtxt, fg2, dsize)
+
+
+def _paint_cell(p: QPainter, cell: dict, d: dict, panel=None) -> None:
+    """按格子描述画一个仪表组件（自定义预设 / 默认预设共用同一渲染器）。"""
+    kind = str(cell.get("kind") or "")
+    x = float(cell.get("x", 0) or 0)
+    y = float(cell.get("y", 0) or 0)
+    w = float(cell.get("w", 0) or 0)
+    h = float(cell.get("h", 0) or 0)
+    if w <= 0 or h <= 0:
+        return
+    fg = _qcol(cell.get("fg"), COL_WHITE) or COL_WHITE
+    bg_s = str(cell.get("bg") or "")
+    bg = _qcol(bg_s) if bg_s else None
+    fg2 = _qcol(cell.get("fg2"), COL_GT_TITLE) or COL_GT_TITLE
+    src = str(cell.get("source") or "")
+    size = float(cell.get("size", 16) or 16)
+    tsize = float(cell.get("title_size", 8) or 8)
+    title = str(cell.get("title") or "")
+
+    if kind == "text":
+        if bg is not None:
+            _rect(p, x, y, w, h, bg)
+        bdr = str(cell.get("border") or "")
+        if bdr:
+            _rect(p, x, y, w, h, _qcol(bdr, COL_WHITE), outline=True)
+        val = _cell_text_value(d, src) if src else title
+        col = fg
+        if cell.get("color_mode") == "gap":
+            col = gap_color(d.get("gap"))
+        _text(p, (x, y, w, h), val, col, size, bold=bool(cell.get("bold")))
+    elif kind == "card":
+        if cell.get("level"):
+            raw = d.get(src)
+            val = gt_level_text(raw)
+            cbg = gt_level_color(raw)
+        else:
+            val = _cell_text_value(d, src)
+            cbg = bg if bg is not None else COL_GT_CARD
+        _gt_card(p, x, y, w, h, title, val, bg=cbg, fg=fg, title_fg=fg2,
+                 value_size=size, title_size=tsize)
+    elif kind in ("bar_v", "bar_h"):
+        frac = _bar_fraction(src, d.get(src))
+        _rect(p, x, y, w, h, bg if bg is not None else COL_DIM)
+        if kind == "bar_v":
+            bh = h * frac
+            if bh > 0:
+                _rect(p, x, y + h - bh, w, bh, fg)
+        else:
+            bw = w * frac
+            if bw > 0:
+                _rect(p, x, y, bw, h, fg)
+    elif kind == "gear_table":
+        gear = int(d.get("gear", 0) or 0)
+        ng = int(d.get("gear_count") or 8)
+        ng = max(1, min(20, ng))
+        tokens = ["N"] + [str(i) for i in range(1, ng + 1)]
+        n = len(tokens)
+        step = w / n
+        cur_idx = 0 if gear <= 0 else min(gear, ng)
+        for i, tok in enumerate(tokens):
+            col = fg if i == cur_idx else fg2
+            _text(p, (x + i * step, y, step, h), tok, col, size,
+                  bold=(i == cur_idx))
+    elif kind == "gear_big":
+        val = _cell_text_value(d, src or "gear_txt")
+        if bg is not None:
+            _rect(p, x, y, w, h, bg)
+        bdr = str(cell.get("border") or "")
+        if bdr:
+            _rect(p, x, y, w, h, _qcol(bdr, COL_WHITE), outline=True)
+        _text(p, (x, y, w, h), val, fg, size)
+        show_drs = bool(cell.get("drs"))
+        if show_drs and panel is not None and cell.get("item"):
+            show_drs = panel._vis(getattr(panel, "_style", "f1"), "drs")
+        if show_drs and d.get("drs"):
+            _text(p, (x + 4, y + 30, 55, 22), "DRS", COL_GREEN, 16, bold=True)
+    elif kind == "tyres_f1":
+        temps = d.get("temps") or ["--"] * 4
+        press = d.get("press") or ["--"] * 4
+        for k in range(4):
+            cx = x + (0.16 if k % 2 == 0 else 0.84) * w
+            cy = y + (0.0 if k < 2 else 0.525) * h
+            t = temps[k] if k < len(temps) else "--"
+            pr = press[k] if k < len(press) else "--"
+            _text(p, (cx - 22, cy, 44, 20), t, fg, size)
+            _text(p, (cx - 22, cy + 18, 44, 20), pr, fg2, size)
+    elif kind == "bars":
+        mini = getattr(panel, "_mini_colors", None) if panel is not None else None
+        secs = getattr(panel, "_sector_colors", None) if panel is not None else None
+        if not mini:
+            cols = [COL_FAST, COL_FAST, COL_FLAT, COL_SLOW, COL_FAST,
+                    COL_FAST, COL_SLOW, COL_FAST]
+            mini = [(i / 25.0, (i + 1) / 25.0, cols[i % len(cols)])
+                    for i in range(25)]
+        if not secs:
+            secs = [(0.0, 1 / 3, COL_FAST), (1 / 3, 2 / 3, COL_FAST),
+                    (2 / 3, 1.0, COL_SLOW)]
+        mh = h * 5.0 / 13.0
+        sy = y + h * 7.0 / 13.0
+        sh = h * 6.0 / 13.0
+        for lo, hi, col in mini:
+            x0 = x + w * max(0.0, min(1.0, lo))
+            x1 = x + w * max(0.0, min(1.0, hi))
+            if x1 - x0 > 0.5:
+                _rect(p, x0 + 0.4, y, max(0.5, x1 - x0 - 0.8), mh, col)
+        for lo, hi, col in secs:
+            x0 = x + w * max(0.0, min(1.0, lo))
+            x1 = x + w * max(0.0, min(1.0, hi))
+            if x1 - x0 > 0.5:
+                _rect(p, x0 + 0.8, sy, max(0.5, x1 - x0 - 1.6), sh, col)
+    elif kind == "rpm":
+        if str(cell.get("style") or "gt") == "f1":
+            _paint_rpm_f1_cell(p, cell, d)
+        else:
+            _paint_rpm_cell(p, d, x, y, w, fg)
+    elif kind == "roadbook":
+        _paint_roadbook_cell(p, cell, d)
+    elif kind == "line":
+        if w >= h:
+            _line(p, x, y + h / 2.0, x + w, y + h / 2.0, fg)
+        else:
+            _line(p, x + w / 2.0, y, x + w / 2.0, y + h, fg)
+
+
 def _sample_preview_data() -> dict:
     """预览图（仪表选项栏）用的静态样例数据。"""
     return {
         "speed": "213", "time": "1:42.123", "gap": -0.123,
         "lap": 2, "corner": "T14", "bb": "54.5", "rc": "50",
+        "turn_no": 14, "turn_no_txt": "T14", "turn_grade": "slow",
+        "turn_grade_name": "慢速弯", "turn_dir": "R",
+        "turn_dist": 85.0, "turn_dist_txt": "85 m",
+        "turn_apex_dist": 112.0, "turn_apex_dist_txt": "112 m",
         "ers": "6", "mode": "1", "drs": True,
         "energy_pct": 0.62, "batt_pct": 0.78,
         "gear": 6, "gear_txt": "6", "gear_count": 8,
@@ -182,19 +634,34 @@ def _sample_preview_data() -> dict:
         "press": ["23", "23", "23", "23"],
         "press_f": [23.0, 23.0, 23.0, 23.0],
         "rpm": 6500, "max_rpm": 8000,
+        "rpm_pct": 81.25, "rpm_pct_txt": "81%",
         "tc": 2, "abs": 2,
         "fastest_txt": "1:33.983", "predicted_txt": "1:33.860",
         "fastest_s": 93.983, "predicted_s": 93.86,
+        # 派生显示文本（格子「显示数据」的 source；2026-12-20 格子化）
+        "gap_txt": "-0.123", "lap_txt": "2 LAP", "rc_txt": "RC:50",
+        "bb_txt": "BB:54.5", "ers_txt": "ERS: 6", "eb_txt": "EB:1",
+        "energy_txt": "62%", "batt_txt": "78%", "drs_txt": "DRS",
+        "tc_txt": "2", "abs_txt": "2",
+        "temp_fl": "90", "temp_fr": "90", "temp_rl": "90", "temp_rr": "90",
+        "press_fl": "23.0", "press_fr": "23.0", "press_rl": "23.0",
+        "press_rr": "23.0",
     }
 
 
-def preview_pixmap(style: str = "f1", width: int = 140) -> QPixmap:
-    """生成某风格的静态样例预览图（仪表选项栏显示「名字+预览图」用）。"""
+def preview_pixmap(style: str = "f1", width: int = 140, cells=None) -> QPixmap:
+    """生成某风格的静态样例预览图（仪表选项栏显示「名字+预览图」用）。
+
+    cells 给了就用这套自定义格子（`[]` = 空白仪表）；None = 内置默认预设。
+    （2026-12-21：实时页仪表选择栏要显示各自定义仪表的预览）
+    """
     height = max(1, int(round(width * H / W)))
     pm = QPixmap(width, height)
     pm.fill(QColor(0, 0, 0))
     w = DashPanel()
     w._style = style if style in ("f1", "gt") else "f1"
+    if cells is not None:
+        w.set_custom_presets({w._style: cells})
     w._data = _sample_preview_data()
     cols = [COL_FAST, COL_FAST, COL_FLAT, COL_SLOW, COL_FAST,
             COL_FAST, COL_SLOW, COL_FAST]
@@ -223,6 +690,8 @@ class DashPanel(QWidget):
         self._live = None
         self._state = "off"            # off | loading | main
         self._style = "f1"             # 仪表风格：f1 | gt
+        self._hidden_dash: set[str] = set()   # 隐藏的显示项（"f1.speed" / "gt.rpm"…）
+        self._custom_layouts: dict = {}       # 自定义预设 {style: cells|None}
         self._loading_until = 0.0
         self._data: dict = {}
         self._prev_params: dict = {}
@@ -234,6 +703,7 @@ class DashPanel(QWidget):
         self._ref_mini = None          # [(lo, hi, duration)] 25 段
         self._hist_sectors: list[float] = []
         self._corners = None
+        self._lap_len = 0.0
 
         # 当前圈分段状态
         self._prev_sector = None
@@ -278,6 +748,38 @@ class DashPanel(QWidget):
     def style(self) -> str:
         return self._style
 
+    def set_hidden_items(self, items) -> None:
+        """按设置隐藏显示项（key 形如 'f1.speed' / 'gt.rpm'）；空 = 全显示。"""
+        self._hidden_dash = {str(x) for x in (items or ())}
+        self.update()
+
+    def _vis(self, style: str, key: str) -> bool:
+        """某个显示项是否可见（style = f1 / gt，key 见 DASH_ITEMS）。"""
+        return f"{style}.{key}" not in self._hidden_dash
+
+    def set_custom_presets(self, layouts) -> None:
+        """自定义仪表预设：{style: cells 列表 | None}；None = 用内置默认预设。
+
+        格子经 core.dash_layout.sanitize_preset 清洗（非法/重叠的丢弃）。
+        """
+        out: dict = {}
+        if isinstance(layouts, dict):
+            for st in ("f1", "gt"):
+                cells = layouts.get(st)
+                if isinstance(cells, list):
+                    p = sanitize_preset({"name": st, "cells": cells})
+                    out[st] = p["cells"] if p is not None else None
+        self._custom_layouts = out
+        self.update()
+
+    def _active_cells(self, style: str) -> list:
+        """当前生效的格子列表：自定义预设优先，否则内置默认预设。"""
+        if style in (self._custom_layouts or {}):
+            lay = self._custom_layouts[style]
+            if lay is not None:
+                return lay
+        return DEFAULT_PRESETS.get(style, DEFAULT_PRESETS["f1"])["cells"]
+
     def on_disconnected(self) -> None:
         self._live = None
         self._state = "off"
@@ -292,6 +794,7 @@ class DashPanel(QWidget):
         self._ref_mini = None
         self._hist_sectors = []
         self._corners = None
+        self._lap_len = 0.0
         self._gear_count = None
         self._gear_seen = 0
         self._ers_quota_kj = None
@@ -310,6 +813,13 @@ class DashPanel(QWidget):
             self._corners = corners_for_session(live)
         except Exception:
             self._corners = []
+        # 路书距离用：赛道（AI 线）总长 m
+        try:
+            from core.ai_line import ai_line_for_session
+            _ai = ai_line_for_session(live)
+            self._lap_len = float(_ai.length()) if _ai is not None else 0.0
+        except Exception:
+            self._lap_len = 0.0
 
         st = getattr(live, "static", None)
         self._track = getattr(st, "track", "") or ""
@@ -504,8 +1014,22 @@ class DashPanel(QWidget):
         else:
             d["lap"] = 1
 
-        # 弯道（当前所在弯；不在弯里就显示下一个）
-        d["corner"] = self._corner_text(getattr(f, "ncp", 0.0) if f else 0.0)
+        # 弯道（当前所在弯；不在弯里就显示下一个）+ 路书数据（弯号/类型/方向/距离）
+        _ncp = getattr(f, "ncp", 0.0) if f is not None else 0.0
+        d["corner"] = self._corner_text(_ncp)
+        if f is not None:
+            try:
+                d.update(self._turn_info(_ncp, "entry"))
+                _ta = self._turn_info(_ncp, "apex")
+                d["turn_apex_dist"] = _ta.get("turn_dist")
+                d["turn_apex_dist_txt"] = _ta.get("turn_dist_txt")
+            except Exception:
+                pass
+        else:
+            d.update({"turn_no": None, "turn_no_txt": "T--", "turn_grade": "",
+                      "turn_grade_name": "", "turn_dir": "",
+                      "turn_dist": None, "turn_dist_txt": "--",
+                      "turn_apex_dist": None, "turn_apex_dist_txt": "--"})
 
         # 差距（与历史最快圈按进度比较）
         d["gap"] = self._gap(cur, elapsed)
@@ -611,6 +1135,32 @@ class DashPanel(QWidget):
         d["predicted_txt"] = (self._fmt_time(pred)
                               if (pred is not None and pred > 0) else "--")
 
+        # ---- 派生显示文本（仪表格子「显示数据」的 source；2026-12-20 格子化）----
+        d["gap_txt"] = _fmt_gap(d.get("gap"))
+        d["lap_txt"] = f"{d.get('lap', 1)} LAP"
+        d["rc_txt"] = f"RC:{d.get('rc', '--')}"
+        d["bb_txt"] = f"BB:{d.get('bb', '--')}"
+        d["ers_txt"] = f"ERS: {d.get('ers', '--')}"
+        d["eb_txt"] = f"EB:{d.get('mode', '--')}"
+        _ep = d.get("energy_pct")
+        d["energy_txt"] = f"{_ep * 100:.0f}%" if _ep is not None else "--"
+        _bp = d.get("batt_pct")
+        d["batt_txt"] = f"{_bp * 100:.0f}%" if _bp is not None else "--"
+        d["drs_txt"] = "DRS" if d.get("drs") else ""
+        d["tc_txt"] = gt_level_text(d.get("tc"))
+        d["abs_txt"] = gt_level_text(d.get("abs"))
+        _rpm = float(d.get("rpm", 0) or 0)
+        _rmx = float(d.get("max_rpm", 0) or 0)
+        _rp = (max(0.0, min(1.0, _rpm / _rmx)) * 100.0) if _rmx > 0 else 0.0
+        d["rpm_pct"] = round(_rp, 2)
+        d["rpm_pct_txt"] = f"{_rp:.0f}%"
+        _temps = d.get("temps") or ["--"] * 4
+        _pf = d.get("press_f") or [None] * 4
+        for _k, _nm in enumerate(("fl", "fr", "rl", "rr")):
+            d[f"temp_{_nm}"] = _temps[_k] if _k < len(_temps) else "--"
+            d[f"press_{_nm}"] = ("%.1f" % float(_pf[_k])
+                                 if _k < len(_pf) and _pf[_k] is not None else "--")
+
         self._data = d
         self._update_sectors(live, f, cur, extra)
         self._update_mini(cur)
@@ -634,17 +1184,93 @@ class DashPanel(QWidget):
         return out
 
     def _corner_text(self, ncp: float) -> str:
+        """当前显示的弯号（2026-12-21：经过弯心就切下一个弯）。
+
+        弯内且 ncp <= 弯心（ncp_apex）→ 当前弯；已过弯心或不在弯内 → 下一个弯（可绕圈）。
+        """
         cs = self._corners or []
         if not cs:
             return "T--"
         try:
             from core.corners import corner_at, next_corner
             c = corner_at(cs, ncp)
-            if c is None:
-                c = next_corner(cs, ncp)
+            if c is not None and float(ncp) <= float(c.ncp_apex) + 1e-9:
+                return f"T{c.index}"
+            c = next_corner(cs, ncp)
             return f"T{c.index}" if c is not None else "T--"
         except Exception:
             return "T--"
+
+    def _turn_info(self, ncp: float, ref: str = "entry") -> dict:
+        """路书数据（2026-12-21）：当前/下一个弯的 弯号 / 类型 / 方向 / 距弯道距离。
+
+        目标弯（2026-12-21 用户要求：**经过弯心就切换下一个弯**）：
+        当前所在弯且未过弯心（`ncp <= ncp_apex`）→ 当前弯；
+        已过弯心或不在弯内 → 下一个弯（`next_corner`，可绕圈）；
+        `ref` 距离口径：`"entry"` = 到**入弯点**（`s_start`，默认）；`"apex"` = 到**弯心**
+        （`s_apex`）。单位米；已越过目标点 → 0（弯内到弯心还剩 s_apex − s_cur）；
+        目标弯在圈首时按绕一圈（+lap_len）计算。
+        """
+        out = {"turn_no": None, "turn_no_txt": "T--", "turn_grade": "",
+               "turn_grade_name": "", "turn_dir": "", "turn_dist": None,
+               "turn_dist_txt": "--"}
+        cs = self._corners or []
+        if not cs:
+            return out
+        try:
+            from core.corners import corner_at, next_corner
+            c = corner_at(cs, ncp)
+            # 在弯内且未过弯心 → 当前弯；过了弯心（或不在弯内）→ 下一个弯
+            use_current = (c is not None
+                           and float(ncp) <= float(c.ncp_apex) + 1e-9)
+            if not use_current:
+                c = next_corner(cs, ncp)
+            if c is None:
+                return out
+            lap_len = float(getattr(self, "_lap_len", 0.0) or 0.0)
+            s_target = float(c.s_apex) if str(ref) == "apex" else float(c.s_start)
+            if not (lap_len > 0):
+                if str(ref) == "apex" and float(c.ncp_apex) > 1e-6:
+                    lap_len = float(c.s_apex) / float(c.ncp_apex)
+                elif float(c.ncp_start) > 1e-6:
+                    lap_len = float(c.s_start) / float(c.ncp_start)
+            dist = None
+            if use_current:                     # 弯内（未过弯心）
+                if lap_len > 0:
+                    s_cur = (float(ncp) % 1.0) * lap_len
+                if str(ref) == "apex":
+                    dist = (max(0.0, s_target - s_cur)
+                            if lap_len > 0 else None)
+                else:
+                    dist = 0.0
+            elif lap_len > 0:
+                s_cur = (float(ncp) % 1.0) * lap_len
+                dist = s_target - s_cur
+                if dist < -0.5:                 # 下一弯在圈首 → 加一圈
+                    dist += lap_len
+                dist = max(0.0, dist)
+            if dist is None:
+                dtxt = "--"
+            elif dist >= 1000.0:
+                dtxt = f"{dist / 1000.0:.2f} km"
+            elif dist <= 0.05:
+                dtxt = "0 m"
+            elif dist < 10.0:
+                dtxt = f"{dist:.1f} m"
+            else:
+                dtxt = f"{dist:.0f} m"
+            out.update({
+                "turn_no": int(c.index),
+                "turn_no_txt": f"T{int(c.index)}",
+                "turn_grade": str(c.grade),
+                "turn_grade_name": str(c.grade_name),
+                "turn_dir": str(c.direction),
+                "turn_dist": None if dist is None else round(float(dist), 2),
+                "turn_dist_txt": dtxt,
+            })
+        except Exception:
+            pass
+        return out
 
     def _gap(self, cur, elapsed: float) -> float | None:
         """当前圈 vs 历史最快圈，同一相对进度的累计时间差（负=更快）。"""
@@ -867,236 +1493,15 @@ class DashPanel(QWidget):
         p.restore()
 
     def _paint_main(self, p: QPainter) -> None:
-        """按当前风格分发到 F1 / GT 绘制。"""
-        if self._style == "gt":
-            self._paint_main_gt(p)
-        else:
-            self._paint_main_f1(p)
-
-    def _paint_main_f1(self, p: QPainter) -> None:
+        """按当前风格的活动预设（自定义或内置默认）逐格绘制。"""
+        style = self._style if self._style in ("f1", "gt") else "f1"
+        cells = self._active_cells(style)
         d = self._data or {}
-        white = COL_WHITE
-        # 左右两列等宽（2026-12-18 用户实测：原来左边 74、右边 115 不对称）
-        # 布局：条13 + 左列95(15..110) + 中列139(110..249) + 右列95(249..344) + 条13(346..359)
-        x_l = 110.0          # 左列右边界 / 中列左边界
-        x_r = 249.0          # 中列右边界 / 右列左边界
-        col_w = x_r - x_l    # 139
-        side_w = 95.0        # 左右列等宽
-        side_x0 = 15.0       # 左列起点
-        side_x1 = x_r + side_w  # 右列终点 = 344
-        # ---- 顶栏 ----
-        _line(p, 0, 37, W, 37)
-        _line(p, x_l, 0, x_l, 37)
-        _line(p, x_r, 0, x_r, 37)
-        _text(p, (0, 0, x_l, 37), d.get("speed", "--"), white, 22)
-        _text(p, (x_l, 0, col_w, 37), d.get("time", "0:00.000"), white, 22)
-        gap = d.get("gap")
-        gc = gap_color(gap)
-        _text(p, (x_r, 0, W - x_r, 37), _fmt_gap(gap), gc, 22)
-
-        # ---- 主区竖线 ----
-        _line(p, x_l, 38, x_l, 222)
-        _line(p, x_r, 38, x_r, 222)
-
-        # ---- 左右能量条 ----
-        lp = d.get("energy_pct")
-        _rect(p, 0, 38, 13, 184, COL_DIM)
-        if lp is not None:
-            bh = 184.0 * max(0.0, min(1.0, float(lp)))
-            _rect(p, 0, 222 - bh, 13, bh, COL_BAR_BLUE)
-        bp = d.get("batt_pct")
-        _rect(p, W - 13, 38, 13, 184, COL_DIM)
-        if bp is not None:
-            bh = 184.0 * max(0.0, min(1.0, float(bp)))
-            _rect(p, W - 13, 222 - bh, 13, bh, COL_BAR_GREEN)
-
-        # ---- 左侧三格 ----
-        _line(p, side_x0, 71, x_l, 71)
-        _line(p, side_x0, 110, x_l, 110)
-        _text(p, (side_x0, 38, side_w, 33), d.get("corner", "T--"),
-              COL_YELLOW, 17)
-        _text(p, (side_x0, 71, side_w, 39), f"{d.get('lap', 1)} LAP",
-              white, 16)
-        _text(p, (side_x0, 110, side_w, 44), f"RC:{d.get('rc', '--')}",
-              COL_BLUE, 15)
-        # 左下百分比框（蓝）
-        _rect(p, 15, 200, 62, 22, white, outline=True)
-        fpt = d.get("energy_pct")
-        _text(p, (15, 200, 62, 22),
-              f"{fpt * 100:.0f}%" if fpt is not None else "--",
-              COL_BLUE, 15)
-
-        # ---- 右侧三格 ----
-        _line(p, x_r, 73, side_x1, 73)
-        _line(p, x_r, 112, side_x1, 112)
-        _text(p, (x_r, 38, side_w, 35), f"BB:{d.get('bb', '--')}",
-              white, 16)
-        _text(p, (x_r, 73, side_w, 39), f"ERS: {d.get('ers', '--')}",
-              white, 16)
-        _text(p, (x_r, 112, side_w, 42), f"EB:{d.get('mode', '--')}",
-              COL_BLUE, 15)
-        # 右下百分比框（绿）
-        _rect(p, 283, 200, 61, 22, white, outline=True)
-        _text(p, (283, 200, 61, 22),
-              f"{bp * 100:.0f}%" if bp is not None else "--",
-              COL_GREEN, 15)
-
-        # ---- 中央挡位表 ----
-        gear = int(d.get("gear", 0) or 0)
-        ng = int(d.get("gear_count") or 8)
-        ng = max(1, min(20, ng))
-        tokens = ["N"] + [str(i) for i in range(1, ng + 1)]
-        n = len(tokens)
-        x0, x1 = x_l + 3.0, x_r - 2.0
-        step = (x1 - x0) / n
-        cur_idx = 0 if gear <= 0 else min(gear, ng)
-        for i, tok in enumerate(tokens):
-            col = COL_GREEN if i == cur_idx else COL_GREEN_DIM
-            _text(p, (x0 + i * step, 40, step, 16), tok, col, 11,
-                  bold=(i == cur_idx))
-        # 大字当前挡位
-        _text(p, (x_l, 62, col_w, 86), d.get("gear_txt", "--"), white, 82)
-        # DRS
-        if d.get("drs"):
-            _text(p, (x_l + 4, 92, 55, 22), "DRS", COL_GREEN, 16, bold=True)
-
-        # ---- 四轮胎温（白）/ 胎压（蓝）----
-        temps = d.get("temps") or ["--"] * 4
-        press = d.get("press") or ["--"] * 4
-        # 顺序 FL FR RL RR
-        pos = [(133, 148), (226, 148), (133, 190), (226, 190)]
-        for k in range(4):
-            cx, cy = pos[k]
-            _text(p, (cx - 22, cy, 44, 20), temps[k], white, 16)
-            _text(p, (cx - 22, cy + 18, 44, 20), press[k], COL_BLUE, 16)
-
-        # ---- 底部两条：mini（上）/ sector（下）----
-        self._paint_bars(p)
-
-    def _paint_gt_rpm(self, p: QPainter, x0: float, x1: float, y0: float) -> None:
-        """
-        GT 顶部 RPM 刻度 + 分段进度条（图二风格：暗条/琥珀色已点亮+白指针）。
-
-        x0/x1 是**转速条**的左右范围。2026-12-19 用户要求：转速条要加长，
-        且相对中央挡位格的左右边距一致（挡位格 120..239 → 条 126..233，
-        左右各 6）。
-        """
-        d = self._data or {}
-        rpm = float(d.get("rpm", 0) or 0)
-        mx = float(d.get("max_rpm", 0) or 0) or 8000.0
-        if mx <= 10000:
-            step = 1000.0
-        elif mx <= 14000:
-            step = 2000.0
-        else:
-            step = 3000.0
-        # 左边 "RPM" 标签（在条左侧上方，和刻度在同一行）
-        _text(p, (x0 - 10.0, y0, 20.0, 14.0), "RPM", COL_WHITE, 8)
-        top = int(np.ceil(mx / step)) * step
-        k = int(round(top / step))
-        for i in range(1, k + 1):
-            val = i * step
-            if val > mx * 1.02:
-                break
-            tx = x0 + (x1 - x0) * (val / mx)
-            # 与 "RPM" 标签重叠的刻度跳过（8000rpm 时 1 会压在标签上）
-            if tx - 6.0 < x0 + 11.0:
+        for c in cells:
+            item = c.get("item")
+            if item and not self._vis(style, item):
                 continue
-            col = COL_RED if val >= mx * 0.85 else COL_WHITE
-            _text(p, (tx - 6.0, y0, 12.0, 14.0), f"{int(round(val / 1000))}",
-                  col, 8)
-        # 分段条
-        by0, bh = y0 + 16.0, 10.0
-        _rect(p, x0, by0, x1 - x0, bh, QColor(40, 40, 46), radius=1)
-        frac = max(0.0, min(1.0, rpm / mx))
-        nseg = 20
-        seg_w = (x1 - x0) / nseg
-        lit = int(round(frac * nseg))
-        for i in range(nseg):
-            c = COL_GT_AMBER if i < lit else QColor(72, 72, 80)
-            _rect(p, x0 + i * seg_w + 0.5, by0 + 1.0, seg_w - 1.0,
-                  bh - 2.0, c)
-        px = x0 + frac * (x1 - x0)
-        _rect(p, max(x0, min(x1 - 5.0, px - 2.5)), by0, 5.0, bh, COL_WHITE)
-
-    def _paint_main_gt(self, p: QPainter) -> None:
-        """GT 风格仪表（参考 GT.png 布局 + 图二配色，2026-12-18 新增）。"""
-        d = self._data or {}
-        white = COL_WHITE
-        # ---- 顶行：TURN / RPM / LAP / SPEED ----
-        _gt_card(p, 2, 0, 58, 36, "TURN", d.get("corner", "T--"),
-                 title_size=8, value_size=12, fg=COL_YELLOW)
-        # 转速条与挡位格（120..239）左右边距一致：126..233，左右各 6
-        self._paint_gt_rpm(p, 126, 233, 1)
-        _gt_card(p, 240, 0, 44, 36, "LAP", f"{d.get('lap', '-')}",
-                 title_size=8, value_size=14)
-        _gt_card(p, 288, 0, 70, 36, "SPEED", d.get("speed", "--"),
-                 bg=COL_GT_LIGHT, fg=COL_GT_DARK,
-                 title_fg=QColor(70, 70, 78), title_size=8, value_size=17)
-        # ---- 胎压 P_xx（左 2x2）/ 胎温 T_xx（右 2x2）----
-        press = d.get("press_f") or [None, None, None, None]
-        temps = d.get("temps") or ["--"] * 4
-        p_names = ["P_FL", "P_FR", "P_RL", "P_RR"]
-        t_names = ["T_FL", "T_FR", "T_RL", "T_RR"]
-        rows = (40.0, 80.0)
-        for k in range(4):
-            cx = (4.0, 62.0)[k % 2]
-            cy = rows[k // 2]
-            pv = press[k]
-            _gt_card(p, cx, cy, 54, 36, p_names[k],
-                     f"{pv:.1f}" if pv is not None else "--",
-                     title_size=8, value_size=14)
-            cx = (243.0, 301.0)[k % 2]
-            _gt_card(p, cx, cy, 54, 36, t_names[k], temps[k],
-                     title_size=8, value_size=14)
-        # ---- 中央挡位（浅色大卡片）----
-        _gt_card(p, 120, 40, 119, 125, "", d.get("gear_txt", "--"),
-                 bg=COL_GT_LIGHT, fg=COL_GT_DARK, value_size=74)
-        # ---- BB / EB / TC / ABS ----
-        _gt_card(p, 4, 121, 54, 40, "BB", d.get("bb", "--"),
-                 title_size=8, value_size=14)
-        _gt_card(p, 62, 121, 54, 40, "EB", d.get("mode", "--"),
-                 title_size=8, value_size=14)
-        tc = d.get("tc")
-        absv = d.get("abs")
-        _gt_card(p, 243, 121, 54, 40, "TC",
-                 gt_level_text(tc),
-                 bg=gt_level_color(tc), title_size=8, value_size=14)
-        _gt_card(p, 301, 121, 54, 40, "ABS",
-                 gt_level_text(absv),
-                 bg=gt_level_color(absv), title_size=8, value_size=14)
-        # ---- 底部三栏：FASTEST LAP / DIFF / PREDICTED LAP ----
-        _gt_card(p, 0, 170, 118, 46, "FASTEST LAP",
-                 d.get("fastest_txt", "--"), title_size=9, value_size=13)
-        _gt_card(p, 121, 170, 118, 46, "DIFF",
-                 _fmt_gap(d.get("gap")), title_size=9, value_size=14)
-        _gt_card(p, 241, 170, 118, 46, "PREDICTED LAP",
-                 d.get("predicted_txt", "--"), title_size=9, value_size=13)
-        # ---- 最底下两栏依旧是 sector 区（mini / sector）----
-        self._paint_bars(p)
-
-    def _paint_bars(self, p: QPainter) -> None:
-        # mini：y 226..231
-        ym, hm = 226.0, 5.0
-        mini = self._mini_colors
-        if not mini:
-            mini = [(i / 25.0, (i + 1) / 25.0, COL_NEUTRAL) for i in range(25)]
-        for lo, hi, col in mini:
-            x0 = W * max(0.0, min(1.0, lo))
-            x1 = W * max(0.0, min(1.0, hi))
-            if x1 - x0 > 0.5:
-                _rect(p, x0 + 0.4, ym, max(0.5, x1 - x0 - 0.8), hm, col)
-        # sector：y 233..239
-        ys, hs = 233.0, 6.0
-        secs = self._sector_colors
-        if not secs:
-            secs = [(0.0, 1 / 3, COL_NEUTRAL), (1 / 3, 2 / 3, COL_NEUTRAL),
-                    (2 / 3, 1.0, COL_NEUTRAL)]
-        for lo, hi, col in secs:
-            x0 = W * max(0.0, min(1.0, lo))
-            x1 = W * max(0.0, min(1.0, hi))
-            if x1 - x0 > 0.5:
-                _rect(p, x0 + 0.8, ys, max(0.5, x1 - x0 - 1.6), hs, col)
+            _paint_cell(p, c, d, self)
 
     # ------------------------------------------------------------ 测试辅助
     @property

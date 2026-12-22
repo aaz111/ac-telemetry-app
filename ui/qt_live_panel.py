@@ -20,7 +20,7 @@ from pathlib import Path
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QFont, QIcon
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QFrame,
                                QHBoxLayout, QLabel, QMessageBox, QPushButton,
@@ -83,12 +83,20 @@ class LivePanel(QWidget):
 
     REFRESH_MS = 100
     WINDOW_S = 40.0
+    # 实时页「仪表」选择栏点选某仪表：(style, 仪表名或""=内置默认)
+    # 主窗口接住后写入 settings.dash_instruments[style].active 并持久化（2026-12-21）
+    instrument_selected = Signal(str, str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.live: LiveSession | None = None
         self._paused = False
         self._float = None          # 仪表悬浮窗（DashFloatWindow）
+        self._dash_hidden: list[str] = []   # 仪表显示项隐藏列表（settings.dash）
+        self._dash_layouts: dict = {}       # 自定义仪表预设（settings.dash_custom）
+        # 仪表集合（含自定义仪表；实时页「仪表」选择栏用，2026-12-21）
+        self._dash_states: dict = {"f1": {"active": "", "items": []},
+                                   "gt": {"active": "", "items": []}}
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(8, 6, 8, 6)
@@ -261,32 +269,18 @@ class LivePanel(QWidget):
         t = QLabel("仪表")
         t.setObjectName("SectionTitle")
         sl.addWidget(t)
-        self._dash_btns = {}
-        grp = QButtonGroup(side)
-        grp.setExclusive(True)
-        for style, name in (("f1", "F1 仪表"), ("gt", "GT 仪表")):
-            b = QToolButton(side)
-            b.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
-            icon_w = 156
-            b.setIcon(QIcon(preview_pixmap(style, icon_w)))
-            b.setIconSize(QSize(icon_w, int(round(icon_w * 239 / 359))))
-            b.setText(name)
-            b.setCheckable(True)
-            b.setMinimumHeight(126)
-            b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-            b.setStyleSheet(
-                f"QToolButton {{ color: {C['text']}; background: transparent;"
-                f" border: 1px solid {C['border']}; border-radius: 8px;"
-                f" padding: 4px; font-size: 9pt; }}"
-                f"QToolButton:checked {{ border: 2px solid {C['accent']};"
-                f" background: {C['panel']}; }}")
-            b.clicked.connect(lambda _checked=False, s=style:
-                              self._on_instrument_change(s))
-            grp.addButton(b)
-            sl.addWidget(b)
-            self._dash_btns[style] = b
-        self._dash_btns["f1"].setChecked(True)
+        # 仪表按钮列表：内置默认（F1 默认 / GT 默认）+ 各自定义仪表（2026-12-21 同步）
+        self._dash_side = side
+        self._dash_list = QWidget()
+        self._dash_list.setStyleSheet("background: transparent;")
+        self._dash_list_layout = QVBoxLayout(self._dash_list)
+        self._dash_list_layout.setContentsMargins(0, 0, 0, 0)
+        self._dash_list_layout.setSpacing(8)
+        sl.addWidget(self._dash_list)
         sl.addStretch(1)
+        self._dash_btns: dict = {}
+        self._dash_btn_grp = None
+        self._rebuild_dash_buttons()
         # 宽度按内容真实最小需要来定：原先写死 176，而按钮+内边距的
         # minhint 实测 181 → 右侧被裁 5px、预览图/文字显示不全
         # （2026-12-18 用户实测「仪表选项栏被截断」）。
@@ -306,22 +300,182 @@ class LivePanel(QWidget):
         h.addWidget(scroll, 0)
         return page
 
-    def _on_instrument_change(self, style: str) -> None:
-        """选项栏点击：切换嵌入仪表和悬浮窗的仪表风格，并同步勾选状态。"""
+    def _rebuild_dash_buttons(self) -> None:
+        """重建右侧「仪表」选择栏：内置默认 + 各自定义仪表，每个按钮用该仪表自己的
+        格子渲染预览图（2026-12-21：实时采集页同步自定义仪表）。"""
+        from .dash_panel import preview_pixmap
+        lay = getattr(self, "_dash_list_layout", None)
+        side = getattr(self, "_dash_side", None)
+        if lay is None or side is None:
+            return
+        while lay.count():
+            it = lay.takeAt(0)
+            wd = it.widget()
+            if wd is not None:
+                wd.setParent(None)
+                wd.deleteLater()
+        self._dash_btns = {}
+        entries = []
+        for style in ("f1", "gt"):
+            st = self._dash_states.get(style) or {"active": "", "items": []}
+            entries.append((style, "", f"{style.upper()} 默认", None))
+            for it in st.get("items") or []:
+                nm = str(it.get("name") or "")
+                if not nm:
+                    continue
+                entries.append((style, nm, nm, it.get("cells") or []))
+        grp = QButtonGroup(side)
+        grp.setExclusive(True)
+        self._dash_btn_grp = grp
+        icon_w = 156
+        for style, name, label, cells in entries:
+            b = QToolButton(side)
+            b.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+            try:
+                b.setIcon(QIcon(preview_pixmap(style, icon_w, cells)))
+            except Exception:
+                pass
+            b.setIconSize(QSize(icon_w, int(round(icon_w * 239 / 359))))
+            b.setText(label)
+            b.setToolTip(f"{style.upper()} 仪表：{label}")
+            b.setCheckable(True)
+            b.setMinimumHeight(126)
+            b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+            b.setStyleSheet(
+                f"QToolButton {{ color: {C['text']}; background: transparent;"
+                f" border: 1px solid {C['border']}; border-radius: 8px;"
+                f" padding: 4px; font-size: 9pt; }}"
+                f"QToolButton:checked {{ border: 2px solid {C['accent']};"
+                f" background: {C['panel']}; }}")
+            b.clicked.connect(
+                lambda _checked=False, s=style, n=name:
+                self._on_instrument_pick(s, n))
+            grp.addButton(b)
+            self._dash_btns[(style, name)] = b
+            lay.addWidget(b)
+        lay.addStretch(1)
+        self._sync_dash_checks()
+
+    def _active_name(self, style: str) -> str:
+        st = self._dash_states.get(style) or {"active": "", "items": []}
+        act = str(st.get("active") or "")
+        return act if any(it.get("name") == act
+                          for it in st.get("items") or []) else ""
+
+    def _sync_dash_checks(self) -> None:
+        """按钮勾选 = 当前风格 + 该风格活动仪表（内部状态为准）。"""
+        cur_style = str(getattr(self.dashboard, "style", "f1") or "f1")
+        cur_name = self._active_name(cur_style)
+        for (style, name), b in (self._dash_btns or {}).items():
+            try:
+                b.blockSignals(True)
+                b.setChecked(style == cur_style and name == cur_name)
+                b.blockSignals(False)
+            except Exception:
+                pass
+
+    def _layouts_from_states(self) -> dict:
+        out = {}
+        for style in ("f1", "gt"):
+            st = self._dash_states.get(style) or {"active": "", "items": []}
+            nm = str(st.get("active") or "")
+            item = next((it for it in st.get("items") or []
+                         if it.get("name") == nm), None)
+            out[style] = item.get("cells") if item is not None else None
+        return out
+
+    def _switch_dash_now(self, style: str, name: str = "") -> None:
+        """立即切换本面板/悬浮窗的仪表（风格 + 活动仪表格子）并同步勾选。"""
         style = style if style in ("f1", "gt") else "f1"
         try:
             self.dashboard.set_style(style)
         except Exception:
             pass
+        layouts = self._layouts_from_states()
+        self._dash_layouts = dict(layouts)
+        try:
+            self.dashboard.set_custom_presets(layouts)
+        except Exception:
+            pass
         if self._float is not None:
             try:
                 self._float.dash.set_style(style)
+                self._float.dash.set_custom_presets(layouts)
+                self._float.dash.set_hidden_items(self._dash_hidden)
                 self._float.dash.update()
             except Exception:
                 pass
-        for k, b in getattr(self, "_dash_btns", {}).items():
+        self.dashboard.update()
+        self._sync_dash_checks()
+
+    def _on_instrument_pick(self, style: str, name: str = "") -> None:
+        """「仪表」选择栏点击：立即切换，并发 instrument_selected 让主窗口持久化 active。"""
+        style = style if style in ("f1", "gt") else "f1"
+        nm = str(name or "")
+        st = self._dash_states.get(style) or {"active": "", "items": []}
+        if nm and not any(it.get("name") == nm for it in st.get("items") or []):
+            nm = ""
+        # 先在本地状态里记下（主窗口未连接/独立使用时也能正确勾选）
+        st = dict(st)
+        st["active"] = nm
+        self._dash_states[style] = st
+        self._switch_dash_now(style, nm)
+        try:
+            self.instrument_selected.emit(style, nm)
+        except Exception:
+            pass
+
+    def _on_instrument_change(self, style: str) -> None:
+        """兼容旧接口：切到该风格当前选中的仪表（无自定义则内置默认）。"""
+        style = style if style in ("f1", "gt") else "f1"
+        self._on_instrument_pick(style, self._active_name(style))
+
+    def set_dash_instruments(self, states, style: str | None = None) -> None:
+        """同步仪表集合（含自定义仪表）到实时页「仪表」选择栏（2026-12-21）。
+
+        states = {"f1": {"active","items"}, "gt": {...}}；按各自定义仪表重建按钮
+        （预览图用该仪表的格子），并把各风格活动仪表的格子套到主仪表与悬浮窗。
+        """
+        from core.dash_layout import normalize_instruments
+        src = states if isinstance(states, dict) else {}
+        st = {}
+        for s in ("f1", "gt"):
+            st[s] = normalize_instruments(src.get(s))
+        self._dash_states = st
+        if style in ("f1", "gt"):
             try:
-                b.setChecked(k == style)
+                self.dashboard.set_style(style)
+            except Exception:
+                pass
+        self.set_dash_layouts(self._layouts_from_states())
+        self._rebuild_dash_buttons()
+
+    def set_hidden_dash_items(self, hidden) -> None:
+        """按设置隐藏仪表显示项（key 形如 'f1.speed' / 'gt.rpm'）；悬浮窗同步。"""
+        keys = [str(x) for x in (hidden or ())]
+        self._dash_hidden = keys
+        try:
+            self.dashboard.set_hidden_items(keys)
+        except Exception:
+            pass
+        if self._float is not None:
+            try:
+                self._float.dash.set_hidden_items(keys)
+                self._float.dash.update()
+            except Exception:
+                pass
+
+    def set_dash_layouts(self, layouts) -> None:
+        """自定义仪表预设 {style: cells|None}：同步主仪表与悬浮窗。"""
+        self._dash_layouts = dict(layouts) if isinstance(layouts, dict) else {}
+        try:
+            self.dashboard.set_custom_presets(self._dash_layouts)
+        except Exception:
+            pass
+        if self._float is not None:
+            try:
+                self._float.dash.set_custom_presets(self._dash_layouts)
+                self._float.dash.update()
             except Exception:
                 pass
 
@@ -358,6 +512,14 @@ class LivePanel(QWidget):
             fw = DashFloatWindow()
             fw.on_closed = self._on_float_closed
             self._float = fw
+        try:
+            self._float.dash.set_hidden_items(self._dash_hidden)
+        except Exception:
+            pass
+        try:
+            self._float.dash.set_custom_presets(self._dash_layouts)
+        except Exception:
+            pass
         try:
             self._float.dash.set_style(self.dashboard.style)
         except Exception:

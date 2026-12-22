@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QHBoxLayout, QLabel,
                                QPushButton, QVBoxLayout, QWidget)
 
 from core.session import Lap, Session, fmt_laptime
+from core.corners import GRADE_COLORS as _CORNER_GRADE_COLORS
 from .common import quantize_colors
 from .qt_plots import (apply_plot_theme, refresh_pg_config, _ColorBar,
                        _PlotBox, _brush, _empty_hint, _hide_hint,
@@ -657,13 +658,9 @@ class TrackPanel(QWidget):
     # 弯道分级配色。与 `make_corner_*.py` 出图脚本一致（红/橙/黄/绿/浅蓝），
     # 刻意避开成绩四色（紫/绿/黄/青）—— 那套已经在圈次表和 sector 条上用着，
     # 同一屏两套语义冲突会看不出谁是谁。
-    CORNER_COLORS = {
-        "hairpin": "#ff3b30",     # 红
-        "slow": "#ff9500",        # 橙
-        "medium": "#ffcc00",      # 黄
-        "fast": "#34c759",        # 绿
-        "sweeper": "#5ac8fa",     # 浅蓝
-    }
+    # 弯道分级配色（红/橙/黄/绿/浅蓝）——与路书弯道类型图标共用
+    # `core.corners.GRADE_COLORS` 单一来源（2026-12-21）
+    CORNER_COLORS = dict(_CORNER_GRADE_COLORS)
 
     def _draw_corners(self) -> None:
         """

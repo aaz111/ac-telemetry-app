@@ -20,6 +20,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,
                                QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from core.cross_file import SessionCache, sessions_for
+from core.dash_layout import sanitize_preset as _sanitize_dash_preset
+from core.dash_layout import normalize_instruments as _norm_dash_instruments
 from core.records import (best_file_for, get_record, load_records,
                           load_ui_state, save_records, session_key,
                           update_record, update_ui_state, write_best_lap)
@@ -33,7 +35,7 @@ from .theme import (C, MODE_DARK, MODE_LIGHT, MODE_NAMES, MODE_AUTO,
                     effective_light, get_mode, next_mode, set_mode)
 from .track_panel import TrackPanel
 from .app_settings import (SETTINGS_KEY, TAB_ITEMS, SettingsDialog,
-                           dialog_qss, hidden_subplots, load_settings,
+                           dialog_qss, hidden_dash_items, hidden_subplots, load_settings,
                            normalize_settings, save_settings,
                            set_setting as _settings_set,
                            visible_tabs as _visible_tab_keys)
@@ -1421,6 +1423,11 @@ class App(QMainWindow):
         # 车身姿态页（2026-12-08 新增）：俯仰/侧倾/漂移角/四轮滑移率
         self.attitude = AttitudePanel()
         self.live_panel = LivePanel()
+        try:                        # 实时页「仪表」选择栏点选 → 持久化 active（2026-12-21）
+            self.live_panel.instrument_selected.connect(
+                self._on_dash_instrument_picked)
+        except Exception:
+            pass
         # 页签注册表：key → 页面（顺序由 app_settings.TAB_ITEMS 决定）
         self._tabs = {
             "main": self._plots_page,
@@ -1725,6 +1732,8 @@ class App(QMainWindow):
             self._apply_tab_visibility()
         if initial or (sid or "").startswith("subplots/"):
             self._apply_subplot_visibility()
+        if initial or (sid or "").startswith("dash/"):
+            self._apply_dash_visibility()
         if initial or sid == "prefs/x_mode":
             self._apply_xmode_pref()
         if initial or sid == "prefs/plot_fill":
@@ -1770,6 +1779,110 @@ class App(QMainWindow):
                 fn(hidden_subplots(self._settings, page))
             except Exception:
                 pass
+
+    def _apply_dash_visibility(self) -> None:
+        """按 settings.dash（显示项开关）与 settings.dash_instruments（仪表集合）
+        更新实时仪表：隐藏项 + 当前活动仪表的格子布局同步到主仪表与悬浮窗。"""
+        panel = getattr(self, "live_panel", None)
+        if panel is None:
+            return
+        fn = getattr(panel, "set_hidden_dash_items", None)
+        if callable(fn):
+            try:
+                fn(hidden_dash_items(self._settings))
+            except Exception:
+                pass
+        fi = getattr(panel, "set_dash_instruments", None)
+        if callable(fi):
+            try:
+                fi({st: self.get_dash_instruments(st) for st in ("f1", "gt")})
+                return
+            except Exception:
+                pass
+        fl = getattr(panel, "set_dash_layouts", None)
+        if callable(fl):
+            layouts = {}
+            for st in ("f1", "gt"):
+                state = self.get_dash_instruments(st)
+                act = state["active"]
+                item = next((it for it in state["items"]
+                             if it.get("name") == act), None)
+                layouts[st] = item["cells"] if item is not None else None
+            try:
+                fl(layouts)
+            except Exception:
+                pass
+
+    def _on_dash_instrument_picked(self, style: str, name: str) -> None:
+        """实时采集页「仪表」选择栏点选某仪表（内置默认或自定义）：
+        切换实时仪表的风格到该仪表并把它设为该风格的 active（持久化 + 通知设置页）。"""
+        style = style if style in ("f1", "gt") else "f1"
+        state = self.get_dash_instruments(style)
+        nm = str(name or "")
+        if nm and not any(it.get("name") == nm for it in state["items"]):
+            nm = ""
+        try:
+            self.live_panel.dashboard.set_style(style)
+        except Exception:
+            pass
+        self.set_dash_instruments(style, {"active": nm, "items": state["items"]},
+                                  persist=True)
+        # 设置页仪表编辑器若已创建，刷新（按钮条高亮同步）
+        dlg = getattr(self, "_settings_dlg", None)
+        ed = getattr(dlg, "_dash_editor", None) if dlg is not None else None
+        if ed is not None:
+            try:
+                ed.refresh()
+            except Exception:
+                pass
+
+    def get_dash_instruments(self, style: str) -> dict:
+        """某风格的仪表集合：{"active": 名或"", "items": [{"name","cells"}]}（规范化副本）。"""
+        style = style if style in ("f1", "gt") else "f1"
+        di = self._settings.get("dash_instruments") or {}
+        return _norm_dash_instruments(di.get(style))
+
+    def set_dash_instruments(self, style: str, state, persist: bool = True) -> bool:
+        """保存某风格的仪表集合（active + items）并同步实时仪表；persist=False 不写盘。"""
+        style = style if style in ("f1", "gt") else "f1"
+        import copy as _copy
+        clean = _norm_dash_instruments(state)
+        new = _copy.deepcopy(self._settings)
+        di = new.get("dash_instruments")
+        if not isinstance(di, dict):
+            di = {"f1": {"active": "", "items": []},
+                  "gt": {"active": "", "items": []}}
+            new["dash_instruments"] = di
+        di[style] = clean
+        self._settings = new
+        if persist and not getattr(self, "_suppress_state_write", False):
+            self._settings = save_settings(self._settings)
+            try:
+                self._ui_state = load_ui_state()
+            except Exception:
+                pass
+        self._apply_dash_visibility()
+        return True
+
+    def set_dash_custom_preset(self, style: str, preset, persist: bool = True) -> bool:
+        """兼容旧接口：preset=None → active=""（切回内置默认仪表，不动自定义仪表）；
+        传 dict（含 cells/name）→ 按名字新增/替换一条自定义仪表并设为 active。"""
+        style = style if style in ("f1", "gt") else "f1"
+        state = self.get_dash_instruments(style)
+        if not isinstance(preset, dict):
+            return self.set_dash_instruments(
+                style, {"active": "", "items": state["items"]}, persist=persist)
+        try:
+            clean = _sanitize_dash_preset(preset)
+        except Exception:
+            clean = None
+        if clean is None:
+            return False
+        nm = str(clean.get("name") or "").strip()[:40] or "自定义预设"
+        items = [it for it in state["items"] if it.get("name") != nm]
+        items.append({"name": nm, "cells": clean["cells"]})
+        return self.set_dash_instruments(
+            style, {"active": nm, "items": items}, persist=persist)
 
     def _apply_xmode_pref(self) -> None:
         mode = str((self._settings.get("prefs") or {}).get("x_mode", "time"))

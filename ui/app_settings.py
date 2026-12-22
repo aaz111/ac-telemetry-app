@@ -22,7 +22,10 @@ from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog,
                                QVBoxLayout, QWidget)
 
 from core.app_info import APP_NAME, APP_VERSION, REPO_URL
+from core.dash_layout import sanitize_preset as _sanitize_dash_preset
+from core.dash_layout import normalize_instruments as _norm_dash_instruments
 from core.records import load_ui_state, update_ui_state
+from .dash_panel import DASH_ITEMS
 from .theme import C, MODE_NAMES, MODES, get_mode
 
 SETTINGS_KEY = "settings"
@@ -33,6 +36,7 @@ SECTIONS = [
     ("about", "软件信息"),
     ("theme", "主题选项"),
     ("telemetry", "遥测选项"),
+    ("dash", "仪表设置"),
 ]
 
 # 页签（工具栏展示的大分类）：(key, 标签) —— 顺序即工具栏顺序
@@ -101,6 +105,15 @@ def default_settings() -> dict:
         "tabs": {k: True for k, _ in TAB_ITEMS},
         "subplots": {f"{p}.{k}": True for p, k, _ in SUBPLOT_ITEMS},
         "prefs": {it["key"]: it["default"] for it in PREF_ITEMS},
+        # 仪表显示项（2026-12-20）：(风格, key, 标签)，默认全 True；
+        # 改 ui_state.json 的 settings.dash（设 false 隐藏）。**设置页暂无 UI**
+        "dash": {f"{s}.{k}": True for s, k, _ in DASH_ITEMS},
+        # 仪表集合（2026-12-21）：按风格各一份 {"active": 名 或 "", "items": [{"name","cells"}]}
+        # active="" = 内置默认仪表；items = 自定义仪表列表（原仪表保持不变、可多份）
+        "dash_instruments": {
+            "f1": {"active": "", "items": []},
+            "gt": {"active": "", "items": []},
+        },
     }
 
 
@@ -119,6 +132,30 @@ def normalize_settings(saved) -> dict:
         for k in d["subplots"]:
             if isinstance(sb.get(k), bool):
                 d["subplots"][k] = sb[k]
+    db = saved.get("dash")
+    if isinstance(db, dict):
+        for k in d["dash"]:
+            if isinstance(db.get(k), bool):
+                d["dash"][k] = db[k]
+    di = saved.get("dash_instruments")
+    if isinstance(di, dict):
+        for st in ("f1", "gt"):
+            d["dash_instruments"][st] = _norm_dash_instruments(di.get(st))
+    # 旧格式迁移（2026-12-20 用 settings.dash_custom[style] = preset|None）：
+    # 新键没有可用数据时，把旧自定义预设转成一条自定义仪表并设为 active
+    dc = saved.get("dash_custom")
+    if isinstance(dc, dict):
+        for st in ("f1", "gt"):
+            cur = d["dash_instruments"][st]
+            if cur["items"] or cur["active"]:
+                continue
+            raw = dc.get(st)
+            if isinstance(raw, dict) and isinstance(raw.get("cells"), list):
+                p = _sanitize_dash_preset(raw)
+                if p is not None:
+                    nm = str(p.get("name") or "自定义预设").strip()[:40] or "自定义预设"
+                    cur["items"].append({"name": nm, "cells": p["cells"]})
+                    cur["active"] = nm
     pr = saved.get("prefs")
     if isinstance(pr, dict):
         for it in PREF_ITEMS:
@@ -189,6 +226,17 @@ def set_setting(settings: dict, sid: str, value) -> dict:
             if same and all(not out["subplots"][k] for k in same):
                 raise ValueError("每个分类至少保留一张子图")
         out["subplots"][rest] = v
+    elif section == "dash":
+        if rest not in out["dash"]:
+            raise KeyError(rest)
+        v = bool(value)
+        style = rest.split(".", 1)[0]
+        if not v:
+            same = [k for k in out["dash"]
+                    if k.startswith(style + ".") and k != rest]
+            if same and all(not out["dash"][k] for k in same):
+                raise ValueError("每种仪表至少保留一个显示项")
+        out["dash"][rest] = v
     elif section == "prefs":
         spec = next((it for it in PREF_ITEMS if it["key"] == rest), None)
         if spec is None:
@@ -217,6 +265,12 @@ def hidden_subplots(settings: dict, page: str) -> list[str]:
     sb = settings.get("subplots") or {}
     return [k for p, k, _ in SUBPLOT_ITEMS
             if p == page and not sb.get(f"{p}.{k}", True)]
+
+
+def hidden_dash_items(settings: dict) -> list[str]:
+    """被隐藏的仪表显示项（形如 'f1.speed' / 'gt.rpm'）；默认全显示。"""
+    ds = settings.get("dash") or {}
+    return [k for k in ds if not ds.get(k, True)]
 
 
 # ---------------------------------------------------------------- 设置页样式
@@ -267,6 +321,7 @@ PAGE_BUILDERS = {
     "about": "_page_about",
     "theme": "_page_theme",
     "telemetry": "_page_telemetry",
+    "dash": "_page_dash",
 }
 
 
@@ -292,6 +347,7 @@ class SettingsDialog(QDialog):
         self._tab_checks: dict[str, QCheckBox] = {}
         self._sub_checks: dict[str, QCheckBox] = {}
         self._pref_controls: dict[str, QWidget] = {}
+        self._dash_editor = None
         self.setWindowTitle("设置")
         self.setModal(False)
         self.resize(920, 640)
@@ -745,6 +801,17 @@ class SettingsDialog(QDialog):
         return page
 
     # ------------------------------------------------------------ 兜底页
+    def _page_dash(self, _sid: str) -> QWidget:
+        """仪表设置：左预览（可交互）+ 右设置区（预设组件 / 格子设置）。"""
+        from .dash_editor import DashLayoutEditor
+        page = QWidget()
+        v = QVBoxLayout(page)
+        v.setContentsMargins(0, 0, 0, 0)
+        editor = DashLayoutEditor(self._app)
+        self._dash_editor = editor
+        v.addWidget(editor)
+        return page
+
     def _page_generic(self, sid: str, name: str) -> QWidget:
         page, il = self._scroll_page()
         lab = QLabel(f"（未实现的分组：{sid}）")
