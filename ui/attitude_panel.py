@@ -17,7 +17,7 @@
 2. **朝向 / 漂移角**：heading 是车身朝向，与轨迹切向的差就是漂移角。
    漂移角单独算（`drift_angle`），因为它才是"甩尾多少"的直接量 ——
    光看 heading 曲线是锯齿（0~2π 循环），没有可读性。
-3. **四轮滑移率**：0=纯滚动，1=完全打滑。四轮分色，
+3. **四轮滑移率**：0=纯滚动，5=完全打滑（AC 原始值可到 10+）。四轮分色，
    用来判断哪个轮先到极限（推头时前轮高、甩尾时后轮高）。
 
 数据缺失
@@ -36,6 +36,11 @@ from .qt_plots import (TYRE_COLORS, TYRE_NAMES, _PlotBox, _empty_hint,
                        _hide_hint, _pen, _set_left_label, _style_plot,
                        apply_plot_theme, refresh_pg_config)
 from .theme import C
+
+# 滑移率图量程（2026-12-26 用户要求）：峰值上限 10，超过 10 的点削峰到 10；
+# 完全打滑阈值 5（不再是 1）
+SLIP_FULL = 5.0
+SLIP_PEAK = 10.0
 
 
 def _deg(rad: np.ndarray) -> np.ndarray:
@@ -138,20 +143,28 @@ class AttitudePanel(QWidget):
         self.update()
 
     # ------------------------------------------------------------ 坐标轴
-    def _build_axes(self) -> None:
-        for b in self._boxes.values():
-            b.clear()
-        self.glw.clear()
-        self._boxes = {}
-
-        b_att = _PlotBox(self.glw, 0)
-        b_head = _PlotBox(self.glw, 1)
-        b_slip = _PlotBox(self.glw, 2)
-        self._boxes = {"att": b_att, "head": b_head, "slip": b_slip}
-
-        for i, h in enumerate((110, 110, 110)):
-            self.glw.ci.layout.setRowStretchFactor(i, h)
-
+    def _build_axes(self, rebuild: bool = False) -> None:
+        """建/复用三张姿态图的坐标轴（2026-12-26：复用 PlotItem/ViewBox）。"""
+        have = bool(self._boxes) and not rebuild
+        if have:
+            for b in self._boxes.values():
+                b.clear_items()
+        else:
+            for b in self._boxes.values():
+                b.clear()
+            self.glw.clear()
+            self._boxes = {}
+            b_att = _PlotBox(self.glw, 0)
+            b_head = _PlotBox(self.glw, 1)
+            b_slip = _PlotBox(self.glw, 2)
+            self._boxes = {"att": b_att, "head": b_head, "slip": b_slip}
+            for i, h in enumerate((110, 110, 110)):
+                self.glw.ci.layout.setRowStretchFactor(i, h)
+            b_head.pi.setXLink(b_att.pi)
+            b_slip.pi.setXLink(b_att.pi)
+        b_att = self._boxes["att"]
+        b_head = self._boxes["head"]
+        b_slip = self._boxes["slip"]
         _style_plot(b_att.pi, hide_x=True)
         _set_left_label(b_att.pi, "角度 °")
         b_att.pi.setTitle("俯仰（黄=点头/抬头） / 侧倾（紫=过弯侧倾）",
@@ -164,11 +177,8 @@ class AttitudePanel(QWidget):
 
         _style_plot(b_slip.pi, show_x_label=True, xlabel="圈内时间 (s)")
         _set_left_label(b_slip.pi, "滑移率")
-        b_slip.pi.setTitle("四轮滑移率（0=纯滚动，1=完全打滑）",
+        b_slip.pi.setTitle("四轮滑移率（0=纯滚动，5=完全打滑）",
                            color=C["text_dim"], size="9pt")
-
-        b_head.pi.setXLink(b_att.pi)
-        b_slip.pi.setXLink(b_att.pi)
         self._apply_hidden()
 
     def set_hidden_items(self, keys) -> None:
@@ -240,21 +250,29 @@ class AttitudePanel(QWidget):
         zs = np.asarray([f.z for f in fs], dtype=float)
 
         b_att = self._boxes["att"]
-        b_att.plot(t, pitch, _pen(C["col_slow"], 1.3, 0.95), z=5)
-        b_att.plot(t, roll, _pen(C["speed"], 1.3, 0.95), z=5)
+        # 2026-12-26：姿态曲线每圈 1.8~3.8 万帧，带抗锯齿描边在 Qt 下每次显示要
+        # 1.4~2s（滑移率高频抖动更达 4s+）；姿态页全部曲线关抗锯齿 → 0.3~0.6s，
+        # 细线几乎看不出差别（滑移率那组还叠加了超限尖峰裁剪，见下方注释）。
+        b_att.plot(t, pitch, _pen(C["col_slow"], 1.3, 0.95), z=5,
+                   antialias=False)
+        b_att.plot(t, roll, _pen(C["speed"], 1.3, 0.95), z=5,
+                   antialias=False)
         b_att.pi.addLine(y=0, pen=_pen(C["border"], 0.8))
 
         # ---- 漂移角
         b_head = self._boxes["head"]
         drift = drift_angle(heading, xs, zs)
         if np.isfinite(drift).sum() >= 2:
-            b_head.plot(t, drift, _pen(C["accent"], 1.3, 0.95), z=5)
+            b_head.plot(t, drift, _pen(C["accent"], 1.3, 0.95), z=5,
+                        antialias=False)
         b_head.pi.addLine(y=0, pen=_pen(C["border"], 0.8))
 
         # ---- 四轮滑移率
         b_slip = self._boxes["slip"]
         has_slip = getattr(sess, "has_wheel_slip", False)
         slip_max = 0.0
+        n_clip = 0
+        slip_series: list[tuple[int, np.ndarray]] = []
         if has_slip:
             for k in range(4):
                 v = np.asarray(
@@ -262,8 +280,27 @@ class AttitudePanel(QWidget):
                      for f in fs], dtype=float)
                 if np.isfinite(v).sum() < 2:
                     continue
-                b_slip.plot(t, v, _pen(TYRE_COLORS[k], 1.2, 0.9), z=5)
-                slip_max = max(slip_max, float(np.nanmax(v)))
+                _mx = float(np.nanmax(v))
+                if np.isfinite(_mx):
+                    slip_max = max(slip_max, _mx)
+                # 2026-12-26：峰值改 10，超过 10 的削峰到 10（不再丢弃尖峰）。
+                # AC 的 wheelSlip 有 1e6~1e7 级脏尖峰（pikes 实测 1.1e7）；
+                # 削峰后坐标有界（≤10），渲染仍快，同时保留"到这里已爆表"的视觉。
+                n_clip += int(np.sum(v > SLIP_PEAK))
+                vp = np.where(v > SLIP_PEAK, SLIP_PEAK, v)
+                vp[vp < 0.0] = np.nan
+                slip_series.append((k, vp))
+        for k, vp in slip_series:
+            if np.isfinite(vp).sum() < 2:
+                continue
+            # 滑移率是高频抖动曲线（0~10 之间每帧来回跳），18k 点带抗锯齿描边
+            # 实测 Qt 重绘 4.3s；只对本图关抗锯齿 → 0.57s（几乎无视觉差别）。
+            b_slip.plot(t, vp, _pen(TYRE_COLORS[k], 1.2, 0.9), z=5,
+                        antialias=False)
+        if has_slip:
+            # 完全打滑阈值 5 的参考虚线
+            b_slip.pi.addLine(y=SLIP_FULL,
+                              pen=_pen(C["text_dim"], 0.9, 0.55, Qt.DashLine))
 
         # ---- X / Y 范围
         tmax = float(t[-1]) if len(t) else 1.0
@@ -286,11 +323,8 @@ class AttitudePanel(QWidget):
             lim_d = 10.0
         b_head.freeze_y(-lim_d, lim_d)
 
-        # 滑移率：0 起（0 是"纯滚动"，是个有意义的基准）
-        if slip_max > 0:
-            b_slip.freeze_y(0, min(2.0, slip_max * 1.2))
-        else:
-            b_slip.freeze_y(0, 1.0)
+        # 滑移率：固定 0~10（0=纯滚动，5=完全打滑，10=峰值上限）
+        b_slip.freeze_y(0, SLIP_PEAK)
 
         # ---- 统计信息
         p_abs = float(np.nanpercentile(np.abs(pitch), 99)) \
@@ -306,7 +340,10 @@ class AttitudePanel(QWidget):
             f"漂移角 P99 {d_abs:.1f}°",
         ]
         if has_slip:
-            parts.append(f"滑移率峰值 {slip_max:.2f}")
+            _peak_txt = f"{min(slip_max, SLIP_PEAK):.2f}"
+            if n_clip:
+                _peak_txt += f"（{n_clip} 个点削峰到 {SLIP_PEAK:g}）"
+            parts.append(f"滑移率峰值 {_peak_txt}")
         else:
             parts.append("无滑移率数据")
         self._info.setText("　·　".join(parts))

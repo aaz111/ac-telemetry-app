@@ -14,9 +14,10 @@ from __future__ import annotations
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter
-from PySide6.QtWidgets import (QHBoxLayout, QLabel, QPushButton, QSizePolicy,
-                               QVBoxLayout, QWidget)
+from PySide6.QtGui import (QColor, QFont, QLinearGradient, QPainter,
+                           QPainterPath)
+from PySide6.QtWidgets import (QGraphicsPathItem, QHBoxLayout, QLabel,
+                               QPushButton, QSizePolicy, QVBoxLayout, QWidget)
 
 from core.session import (Lap, Session, fmt_laptime, interp_at_progress,
                           lap_sectors)
@@ -182,6 +183,42 @@ class _RightAxis:
             pass
 
 
+def _break_time_gaps(x, y, min_gap: float = 0.5, ratio: float = 50.0):
+    """时间轴曲线在「数据被过滤造成的大时间空洞」处断开（2026-12-26）。
+
+    加载层过滤掉 ncp 不正常归零段后（见 core/session._ncp_filter_mask），
+    帧时刻会从 7.6s 直接跳到 68.1s。曲线按顺序连线会把空洞两端的点连成
+    一条斜线 —— 看起来像数据，其实中间没有数据。这里在跳变处插入一个
+    NaN 点让 pyqtgraph 断线。
+
+    只对**单调不减的 X** 且**相对跳变巨大**（> max(min_gap, ratio×中位
+    正步长)）生效：G-G 图（x=加速度，非单调）、进度轴（0..100 均匀步长）
+    和赛道图坐标不受影响。
+    """
+    try:
+        xa = np.asarray(x, dtype=float)
+        ya = np.asarray(y, dtype=float)
+    except Exception:
+        return x, y
+    if xa.ndim != 1 or ya.ndim != 1 or len(xa) != len(ya) or len(xa) < 3:
+        return x, y
+    if not np.all(np.isfinite(xa)):
+        return x, y
+    dx = np.diff(xa)
+    if not np.all(dx >= 0):
+        return x, y
+    pos = dx[dx > 0]
+    if len(pos) == 0:
+        return x, y
+    med = float(np.median(pos))
+    thr = max(min_gap, ratio * med)
+    big = np.flatnonzero(dx > thr)
+    if len(big) == 0:
+        return x, y
+    breaks = big + 1
+    return np.insert(xa, breaks, np.nan), np.insert(ya, breaks, np.nan)
+
+
 class _PlotBox:
     """一个绘图区（可带右轴）+ 它上面所有 item 的登记簿。"""
 
@@ -226,8 +263,19 @@ class _PlotBox:
         self._items.append((vb, item))
         return item
 
-    def plot(self, x, y, pen, vb=None, connect="all", z=None):
-        it = pg.PlotDataItem(x, y, pen=pen, connect=connect)
+    def plot(self, x, y, pen, vb=None, connect="all", z=None,
+             antialias: bool | None = None):
+        """画一条曲线；antialias=None 用全局设置，False 可关掉该曲线的抗锯齿
+        （2026-12-26：高频/密集曲线在 Qt 抗锯齿描边下很慢，见 AttitudePanel 滑移率）。"""
+        kw = {"pen": pen, "connect": connect}
+        if antialias is not None:
+            kw["antialias"] = antialias
+        x2, y2 = _break_time_gaps(x, y)
+        if x2 is not x:
+            # 插入了 NaN 断点必须用 connect="finite"，否则 pyqtgraph 会把
+            # NaN 两侧的点直接连起来（实测 connect="all" 仍连成一段）
+            kw["connect"] = "finite"
+        it = pg.PlotDataItem(x2, y2, **kw)
         if z is not None:
             it.setZValue(z)
         return self.add(vb or self.vb, it)
@@ -1535,6 +1583,8 @@ class PlotPanel(QWidget):
         """
         from core.mini_sector import N_MINI, build, reference_from
 
+        if not laps:
+            return None, None
         valid = self._mini_valid_laps(laps)
         # 至少两个有效圈才生效（跨文件时可来自不同文件）
         if len(valid) < 2:
@@ -1961,36 +2011,43 @@ class PlotPanel(QWidget):
             out.append((x0, x1, c.grade))
         return out
 
-    def _apply_corner_shade(self) -> None:
-        """
-        在四联图上画弯道底纹（2026-12-08 新增，HANDOVER 第 8 节 ②）。
-
-        为什么要做
-        ----------
-        主曲线上只看得到油门/刹车/速度，看不出"这个刹车点对应哪个弯"。
-        把弯区间在四行图上打成淡色底纹，就能一眼对上 ——
-        尤其配合右栏弯道表（点行定位到弯）时，两边能互相印证。
-
-        为什么画在**四行**而不是只画 pedal 行
-        ------------------------------------
-        弯速下降体现在速度（gear 行右轴）、ERS 回收体现在 pwr 行。
-        只画一行的话另外三行对不上位置，读起来还得靠脑补。
-
-        颜色 = 分级色（与赛道图同一套），alpha 很低（0.07）：
-        底纹只是背景参照，不能盖住曲线本身。
-        """
-        # 先清掉上一轮的底纹
-        for reg in self._corner_regions:
-            for key in ("pedal", "gear", "ers", "pwr"):
-                box = self._boxes.get(key)
-                if box is None:
-                    continue
-                try:
-                    box.vb.removeItem(reg)
-                except Exception:
-                    pass
+    def _clear_corner_shade(self) -> None:
+        """移除上一轮弯道底纹（QGraphicsPathItem，2026-12-26 改轻量实现）。"""
+        for ent in getattr(self, "_corner_regions", []):
+            try:
+                key, item = ent
+            except Exception:
+                continue
+            box = self._boxes.get(key)
+            if box is None:
+                continue
+            try:
+                box.vb.removeItem(item)
+            except Exception:
+                pass
+            try:
+                box._items = [(vb, it) for (vb, it) in box._items
+                              if it is not item]
+            except Exception:
+                pass
         self._corner_regions = []
 
+    def _apply_corner_shade(self) -> None:
+        """四联图弯道底纹（2026-12-26 重写：轻量 QGraphicsPathItem）。
+
+        原实现每个 (弯 × 4 行) 都建一个 pg.LinearRegionItem（内部 2 条
+        InfiniteLine + 几十个信号连接）—— pikes peak 108 个弯 = 432 个
+        region / 864 条 InfiniteLine，每次 draw 重建/拆除各一次（实测
+        pikes 单次 0.44s；跨文件+双圈文件一次加载触发 2~4 次 draw 时
+        光底纹就 1.6s，且大量 QGraphicsItem 在真实窗口里反复触发
+        itemChange/信号，是打开该目录卡顿甚至卡死的主因之一）。
+        现在每个 (行 × 弯道分级色) 合成**一个 QGraphicsPathItem**（多个矩形
+        子路径），最多 4 行 × 5 色 = 20 个图元，不再创建 LinearRegionItem /
+        InfiniteLine。Y 范围取当前 ViewBox 可见范围上下留 5% 余量：draw()
+        末尾调用时 Y 范围已由 freeze_y 定死，X 缩放/平移/聚焦时数据坐标
+        自动跟着变，无需重建。
+        """
+        self._clear_corner_shade()
         if not self._shade_corners or not self._corners:
             return
         lap = self._solo or self._best or (
@@ -2002,19 +2059,36 @@ class PlotPanel(QWidget):
             spans = self._corner_spans(lap, prog)
         except Exception:
             return
+        if not spans:
+            return
+        by_grade: dict[str, list[tuple[float, float]]] = {}
         for x0, x1, grade in spans:
-            col = self.CORNER_SHADE.get(grade, "#ffcc00")
-            for key in ("pedal", "gear", "ers", "pwr"):
-                box = self._boxes.get(key)
-                if box is None:
-                    continue
-                reg = pg.LinearRegionItem(
-                    values=(x0, x1), movable=False,
-                    brush=_brush(col, 0.07), pen=pg.mkPen(None))
-                # 比维修区底纹（-50）更靠后，两者重叠时维修区仍看得见
-                reg.setZValue(-60)
-                box.add(box.vb, reg)
-                self._corner_regions.append(reg)
+            by_grade.setdefault(grade, []).append((x0, x1))
+        for key in ("pedal", "gear", "ers", "pwr"):
+            box = self._boxes.get(key)
+            if box is None:
+                continue
+            try:
+                y0, y1 = box.vb.viewRange()[1]
+            except Exception:
+                y0, y1 = 0.0, 1.0
+            if not (y1 > y0):
+                y0, y1 = 0.0, 1.0
+            pad = (y1 - y0) * 0.05
+            y_top, y_h = y0 - pad, (y1 - y0) + 2.0 * pad
+            for grade, ranges in by_grade.items():
+                col = self.CORNER_SHADE.get(grade, "#ffcc00")
+                path = QPainterPath()
+                for x0, x1 in ranges:
+                    w = max(1e-9, float(x1) - float(x0))
+                    path.addRect(QRectF(float(x0), float(y_top),
+                                        float(w), float(y_h)))
+                item = QGraphicsPathItem(path)
+                item.setBrush(_brush(col, 0.07))
+                item.setPen(pg.mkPen(None))
+                item.setZValue(-60)
+                box.add(box.vb, item)
+                self._corner_regions.append((key, item))
 
     # --------------------------------------------------------- 图例
     def _build_legend(self) -> None:
@@ -2230,31 +2304,45 @@ class TyrePanel(QWidget):
                 pass
             self._info.setText(f"已放大：{self._titles[f]}　·　再点一下还原网格")
 
-    def _build_axes(self) -> None:
-        for box in self._boxes:
-            box.clear()
-        self.glw.clear()
-        self._boxes = []
+    def _build_axes(self, rebuild: bool = False) -> None:
+        """建/复用六联图坐标轴（2026-12-26：复用 PlotItem/ViewBox）。
+
+        原实现每次 draw 都 `glw.clear()` 重建 6 个 PlotItem + 清空 scene
+        （实测 0.44s/次，一次打开还重复调用 2~4 次），且大量图元反复创建/销毁。
+        现在首次建好后只 `clear_items()` 清曲线并重设样式/标题，与主曲线
+        `PlotPanel._build_axes(rebuild=False)` 同一策略。
+        """
         titles = ["胎温 内侧", "胎温 中部", "胎温 外侧",
                   "胎芯温度", "胎压", "磨损 %"]
         units = ["℃", "", "℃", "℃", "psi", ""]
-        first = None
-        for i, (title, unit) in enumerate(zip(titles, units)):
-            row, col = divmod(i, 2)
-            box = _PlotBox(self.glw, row, col)
+        have = bool(self._boxes) and not rebuild
+        if have:
+            for box in self._boxes:
+                box.clear_items()
+        else:
+            for box in self._boxes:
+                box.clear()
+            self.glw.clear()
+            self._boxes = []
+            first = None
+            for i in range(6):
+                row, col = divmod(i, 2)
+                box = _PlotBox(self.glw, row, col)
+                if first is None:
+                    first = box
+                else:
+                    box.pi.setXLink(first.pi)
+                self._boxes.append(box)
+            for r in range(3):
+                self.glw.ci.layout.setRowStretchFactor(r, 100)
+        first = self._boxes[0]
+        for i, (box, title, unit) in enumerate(zip(self._boxes, titles, units)):
             last_row = (i >= 4)
             _style_plot(box.pi, hide_x=not last_row,
                         show_x_label=last_row, xlabel="圈内时间 (s)")
             box.pi.setTitle(title, color=C["text_dim"], size="9pt")
             if unit:
                 _set_left_label(box.pi, unit)
-            if first is None:
-                first = box
-            else:
-                box.pi.setXLink(first.pi)
-            self._boxes.append(box)
-        for r in range(3):
-            self.glw.ci.layout.setRowStretchFactor(r, 100)
         # 重建后重新应用聚焦，否则重绘会退回 2×3 网格
         self._apply_focus()
 
@@ -2284,21 +2372,35 @@ class TyrePanel(QWidget):
         t0 = frames[0].t
         t = np.asarray([f.t - t0 for f in frames], dtype=float)
 
-        getters = [
-            lambda f: f.tyresTempI, lambda f: f.tyresTempM,
-            lambda f: f.tyresTempO, lambda f: f.tyresCoreTemp,
-            lambda f: f.tyresPressure, lambda f: f.tyresWear,
-        ]
+        # 2026-12-26 优化：一次取整列矩阵 (n×4)，替代原来 6 框 × 4 轮 × n 帧
+        # 的 getter 调用（20k 帧双圈文件 48 万次 Python 调用 → 6 次列表推导）。
+        attrs = ("tyresTempI", "tyresTempM", "tyresTempO",
+                 "tyresCoreTemp", "tyresPressure", "tyresWear")
         n = len(frames)
         series: list[list[np.ndarray]] = []
-        for box, getter in zip(self._boxes, getters):
+        nan_base = np.full(n, np.nan)
+        for box, attr in zip(self._boxes, attrs):
             per_tyre = []
-            for k in range(4):
-                v = np.full(n, np.nan)
-                for i, f in enumerate(frames):
-                    arr = getter(f)
-                    if len(arr) > k:
-                        v[i] = arr[k]
+            mat = None
+            try:
+                mat = np.asarray([getattr(f, attr) for f in frames],
+                                 dtype=float)
+            except Exception:
+                mat = None
+            if mat is not None and mat.ndim == 2 and mat.shape[0] == n:
+                cols = [mat[:, k] if k < mat.shape[1] else nan_base.copy()
+                        for k in range(4)]
+            else:
+                # 老数据/不规则列：退回逐帧取（保持原语义）
+                cols = []
+                for k in range(4):
+                    v = nan_base.copy()
+                    for i, f in enumerate(frames):
+                        arr = getattr(f, attr)
+                        if len(arr) > k:
+                            v[i] = arr[k]
+                    cols.append(v)
+            for k, v in enumerate(cols):
                 per_tyre.append(v)
                 if np.all(np.isnan(v)):
                     continue
@@ -2574,8 +2676,12 @@ class GGPanel(QWidget):
             t = np.asarray([f.t - t0 for f in fs])
             gx = np.asarray([f.accGx for f in fs])
             gz = np.asarray([f.accGz for f in fs])
-            self._pt.plot(t, gx, pen=_pen(C["accent"], 0.9))
-            self._pt.plot(t, gz, pen=_pen(C["speed"], 0.9))
+            tx, gx_p = _break_time_gaps(t, gx)
+            _, gz_p = _break_time_gaps(t, gz)
+            self._pt.plot(tx, gx_p, pen=_pen(C["accent"], 0.9),
+                          connect="finite")
+            self._pt.plot(tx, gz_p, pen=_pen(C["speed"], 0.9),
+                          connect="finite")
             self._pt.addLine(y=0, pen=_pen(C["border"], 0.6))
             self._pt.setXRange(0, float(t[-1]) if len(t) else 1.0, padding=0)
             # Y 轴按 P99 定界，避免碰撞尖刺把正常区间压扁

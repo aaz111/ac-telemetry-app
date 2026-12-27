@@ -470,6 +470,31 @@ def selftest() -> int:
         assert len(spans_prog) >= max(1, len(cs) // 2), (
             f"只有 {len(spans_prog)}/{len(cs)} 个弯算出了底纹，太少")
 
+        # ---- ②b 底纹轻量化（2026-12-26 性能优化回归守卫）
+        # 旧实现每弯 × 4 行一个 LinearRegionItem（内部 2 条 InfiniteLine）：
+        # pikes peak 108 弯 = 432 个 region / 864 条 InfiniteLine，每次 draw
+        # 重建/拆除一次会卡顿甚至卡死。现在每个 (行 × 分级色) 一个
+        # QGraphicsPathItem，最多 4×5=20 个图元，不得再出现 LinearRegionItem。
+        import pyqtgraph as pg
+        from PySide6.QtWidgets import QGraphicsPathItem
+        p._shade_corners = True
+        p._apply_corner_shade()
+        assert 1 <= len(p._corner_regions) <= 4 * 5, (
+            f"弯道底纹图元数 {len(p._corner_regions)} 超出轻量上限 4×5")
+        for _key, _item in p._corner_regions:
+            assert isinstance(_item, QGraphicsPathItem), \
+                "弯道底纹应为轻量 QGraphicsPathItem（不再用 LinearRegionItem）"
+        for _box in p._boxes.values():
+            assert not any(isinstance(_it, pg.LinearRegionItem)
+                           for _vb, _it in _box._items), \
+                "弯道底纹不应再创建 LinearRegionItem"
+        p._clear_corner_shade()
+        assert p._corner_regions == [], "_clear_corner_shade 未清空登记"
+        for _box in p._boxes.values():
+            assert not any(isinstance(_it, QGraphicsPathItem)
+                           for _vb, _it in _box._items), \
+                "_clear_corner_shade 未从 ViewBox 移除底纹图元"
+
         # ---- ③ UI 结构
         from ui.qt_mainwindow import App as _App
         w = _App()
@@ -743,6 +768,43 @@ def selftest() -> int:
         ap = AttitudePanel()
         ap.draw(raw, [l for l in raw.laps if l.valid][:1] or raw.laps[:1])
         assert len(ap._boxes) == 3, f"姿态面板应有 3 张图，实得 {len(ap._boxes)}"
+        # 2026-12-26 回归守卫：姿态页曾因 wheelSlip 1e7 尖峰 + 18k 点曲线抗锯齿
+        # 重绘 48s（pikes 实测）。这里验证：① 滑移率超过 10 的点削峰到 10（不再
+        # 把 1e7 送进绘制数据）、Y 范围固定 0~10、标题阈值 5=完全打滑；
+        # ② 姿态曲线全部关闭抗锯齿（防再次卡死）。
+        import numpy as _np
+        _fr0 = raw.frames[0]
+        _old_slip = _fr0.wheelSlip
+        _fr0.wheelSlip = (1.1e7, 0.2, 0.3, 0.4)
+        try:
+            ap.draw(raw, [l for l in raw.laps if l.valid][:1] or raw.laps[:1])
+        finally:
+            _fr0.wheelSlip = _old_slip
+        _ys = []
+        for _vb, _it in ap._boxes["slip"]._items:
+            _gd = getattr(_it, "getData", None)
+            if not callable(_gd):
+                continue
+            _x, _y = _gd()
+            if _x is not None and _y is not None and len(_y):
+                _ys.append(float(_np.nanmax(_np.asarray(_y, dtype=float))))
+        assert _ys and max(_ys) <= 10.0 + 1e-6, (
+            f"滑移率未削峰到 10（max={max(_ys) if _ys else None}）——"
+            f"1e7 级尖峰会拖死重绘")
+        assert max(_ys) >= 9.99, (
+            f"1.1e7 尖峰应被削峰到 10 并保留在曲线上，实得 max={max(_ys)}")
+        _yr = ap._boxes["slip"].vb.viewRange()[1]
+        assert abs(_yr[0]) < 1e-6 and abs(_yr[1] - 10.0) < 1e-6, (
+            f"滑移率 Y 范围应固定 0~10，实得 {_yr}")
+        _ttl = ap._boxes["slip"].pi.titleLabel.text
+        assert "5=完全打滑" in _ttl, f"滑移率标题阈值未改为 5：{_ttl!r}"
+        _aa = []
+        for _b in ap._boxes.values():
+            for _vb, _it in _b._items:
+                _cur = getattr(_it, "curve", None)
+                if _cur is not None:
+                    _aa.append(bool(_cur.opts.get("antialias", True)))
+        assert _aa and not any(_aa), f"姿态曲线应全部关闭抗锯齿，实得 {_aa}"
         w = _App()
         try:
             from ui.app_settings import default_settings as _dset
@@ -756,6 +818,128 @@ def selftest() -> int:
         return (f"(4 字段全链路 OK, 漂移角 中位{med:.1f}° P99 {p99:.1f}°, "
                 f"老存档正确判无姿态)")
     report("attitude_and_wheel_slip", _attitude)
+
+    # 4a3b) ncp 过滤（2026-12-26/27 新增）：开头等待段 / 不正常归零段 / 圈尾残余帧
+    def _ncp_anomaly_filter() -> str:
+        """
+        验证 ncp 过滤（用户 2026-12-26/27 要求）。
+
+        ① 开头长时间 ncp≈0 的等待段过滤（短起步平台保留）；
+        ② 已起步后 ncp 归零一段又回升的异常段过滤（回起点重跑过滤预跑段+平台，
+           假回绕只过滤平台）；
+        ③ 圈尾「时间跳 >1s 且坐标跳 >100m、之后 ncp 不再推进」的残余帧过滤；
+        ④ 正常单调圈与圈尾 1→0 回绕保留；过滤后帧数/帧号同步、ncp 单调。
+        """
+        from core.session import (Frame as _Frame, Lap as _Lap,
+                                  Session as _Session,
+                                  _filter_ncp_anomalies, _ncp_filter_mask)
+
+        def _mk(vals, dt=0.05):
+            return [_Frame(t=i * dt, ncp=v, x=float(i), z=0.0)
+                    for i, v in enumerate(vals)]
+
+        # ①+② pikes 实测形态：起步等待 + 预跑到 0.062 + 归零 40 帧 + 重跑
+        n1 = ([0.0] * 30 + [i / 1000 for i in range(1, 63)]
+              + [0.0] * 40 + [i / 1000 for i in range(1, 500)] + [0.999])
+        fs = _mk(n1)
+        keep = _ncp_filter_mask(fs)
+        assert keep[:30] == [False] * 30, "开头长时间 ncp=0 等待段未过滤"
+        _removed = sum(1 for k in keep if not k)
+        assert _removed == 132, (
+            f"应过滤 等待 30 + 预跑/归零 102 = 132 帧，实得 {_removed}")
+        kn = [f.ncp for f, k in zip(fs, keep) if k]
+        assert all(kn[i] <= kn[i + 1] + 1e-9
+                   for i in range(len(kn) - 1)), "过滤后 ncp 应单调不减"
+        assert kn[0] > 0.0001 and kn[-1] == 0.999, "应只保留重跑段到圈尾"
+        # 短起步平台（<15 帧且 <0.5s）保留；正常单调圈不动
+        assert all(_ncp_filter_mask(_mk(
+            [0.0] * 3 + [i / 1000 for i in range(1, 1001)]))), \
+            "短起步平台被误过滤"
+        assert all(_ncp_filter_mask(_mk(
+            [i / 1000 for i in range(0, 1001)]))), "正常单调圈被误过滤"
+        # 圈尾 1→0 的正常回绕：不处理
+        assert all(_ncp_filter_mask(_mk(
+            [i / 1000 for i in range(0, 1001)] + [0.0, 0.0]))), \
+            "圈尾回绕被误过滤"
+        # 假回绕（0.5→0 三帧→0.5 接着跑）：只过滤归零平台
+        k4 = _ncp_filter_mask(_mk(
+            [i / 1000 for i in range(0, 501)] + [0.0, 0.0, 0.0]
+            + [i / 1000 for i in range(501, 1001)]))
+        _bad4 = [i for i, k in enumerate(k4) if not k]
+        assert _bad4 == [501, 502, 503], \
+            f"假回绕应只删除归零平台 3 帧，实得 {_bad4}"
+        # ③ 圈尾残余：56 帧正常 + 末尾 4 帧回到起点（dt 23s、坐标跳 5km、ncp 不动）
+        f_tail = _mk([0.01 + i / 1000 for i in range(56)])
+        _t0 = f_tail[-1].t
+        for j in range(4):
+            f_tail.append(_Frame(t=_t0 + 23.0 + j * 0.05,
+                                 ncp=f_tail[55].ncp, x=5000.0, z=-4600.0))
+        k_tail = _ncp_filter_mask(f_tail)
+        assert k_tail[:56] == [True] * 56 and k_tail[56:] == [False] * 4, (
+            f"圈尾残余 4 帧应被过滤，实得 removed="
+            f"{sum(1 for k in k_tail if not k)}")
+        # ③b 195600 实测形态：预跑到 0.018 → 归零 0.0（跳变 322m，归零后第一帧
+        #     ncp=0.001 不是精确 0）→ 后续 0→1 完整跑完。预跑段删除，重跑段
+        #     作为有效圈保留（不能按"接近离开前值"误判成假回绕）。
+        n5 = ([0.0] * 20 + [i / 2000 for i in range(1, 37)]
+              + [0.0] + [i / 1000 for i in range(1, 1000)] + [1.0])
+        k5 = _ncp_filter_mask(_mk(n5))
+        assert k5[:20] == [False] * 20, "195600 型：开头等待段未过滤"
+        _kn5 = [f.ncp for f, k in zip(_mk(n5), k5) if k]
+        assert _kn5[0] > 0.0001 and abs(_kn5[-1] - 1.0) < 1e-9, \
+            "195600 型：应只保留归零后的 0→1 重跑段"
+        assert all(_kn5[i] <= _kn5[i + 1] + 1e-9
+                   for i in range(len(_kn5) - 1)), "195600 型：重跑段 ncp 应单调"
+
+        def _mk_lap(vals, valid, reported=0):
+            sess3 = _Session(path="<selftest>", rate_hz=20.0)
+            f3 = _mk(vals)
+            for f in f3:
+                f.lap = 1
+            sess3.frames = f3
+            sess3.laps = [_Lap(index=1, start_frame=0, end_frame=len(f3) - 1,
+                               lap_time_s=1.0, valid=valid, reported_ms=reported,
+                               frames=f3[:])]
+            return sess3
+
+        # ③c 加载层有效性：前面含等待段的 0→1 完整圈（215410 型）原始 valid=False
+        #     → 过滤后应为有效圈；无游戏圈速时圈速按剩余帧时长重算
+        _s6 = _mk_lap([0.0] * 30 + [i / 1000 for i in range(1, 1001)], False)
+        _filter_ncp_anomalies(_s6)
+        _l6 = _s6.laps[0]
+        assert _l6.valid and len(_l6.frames) == 1000, (
+            f"215410 型：过滤后应成为有效圈（valid={_l6.valid}, "
+            f"n={len(_l6.frames)}）")
+        assert abs(_l6.lap_time_s - (_l6.frames[-1].t - _l6.frames[0].t)) < 1e-6, \
+            "215410 型：无游戏圈速时圈速应按剩余帧时长重算"
+        # 195600 型：预跑 + 归零 + 0→1 完整，原始 valid=False → 保留重跑段为有效圈
+        _s7 = _mk_lap(n5, False)
+        _filter_ncp_anomalies(_s7)
+        _l7 = _s7.laps[0]
+        assert _l7.valid and len(_l7.frames) == len(_kn5), (
+            f"195600 型：应保留完整重跑圈为有效圈（valid={_l7.valid}, "
+            f"n={len(_l7.frames)} vs {len(_kn5)}）")
+        assert _l7.frames[0].ncp > 0.0001 and _l7.frames[-1].ncp >= 0.99, \
+            "195600 型：有效圈应只剩重跑段"
+        # 端到端：过滤后 lap.frames / sess.frames / 帧号同步
+        sess2 = _Session(path="<selftest>", rate_hz=20.0)
+        f2 = _mk(n1)
+        for f in f2:
+            f.lap = 1
+        sess2.frames = f2
+        sess2.laps = [_Lap(index=1, start_frame=0, end_frame=len(f2) - 1,
+                           lap_time_s=30.0, valid=True, frames=f2[:])]
+        _filter_ncp_anomalies(sess2)
+        lp = sess2.laps[0]
+        assert len(lp.frames) == len(n1) - 132 \
+            and len(sess2.frames) == len(lp.frames), (
+                f"过滤后帧数不对：lap {len(lp.frames)} / sess {len(sess2.frames)}")
+        assert lp.start_frame == 0 and lp.end_frame == len(lp.frames) - 1, \
+            "过滤后 start/end 帧号未重算"
+        return (f"(开头等待+异常归零共 {len(n1) - len(lp.frames)} 帧被过滤, "
+                f"圈尾残余 4 帧过滤, 剩余 ncp 单调; 195600/215410 型重跑段"
+                f"保留为有效圈)")
+    report("ncp_anomaly_filter", _ncp_anomaly_filter)
 
     # 4a4) 刹车区延申（2026-12-08 新增）
     def _brake_zone_extend() -> str:
@@ -1023,6 +1207,93 @@ def selftest() -> int:
         w.tick(live)
         assert w._data.get("gear_count") == 7, "挡位表没有跟随 gear_count 变化"
         w._gear_count = None
+        # data.acd 优先于 data/（2026-12-23 修复：w17/rb22/sf26 实测电量比例只有 sf26 对）
+        # AC 游戏加载打包的 data.acd（没有才读 data/）；旧逻辑只读 data/ → rb22 读到
+        # 过期 8000（acd 里是 7000）、w17 无 data/ 目录 → 退回燃油百分比，都算错。
+        import shutil as _sh
+        import tempfile as _tf
+        from core import car_data as _cd
+        _old_ac_root = _cd.ac_root
+        _real_ac_root = _old_ac_root()
+        _tmp_ac = Path(_tf.mkdtemp(prefix="acd_test_"))
+        try:
+            def _mk_acd(car, files):
+                key = _cd._acd_crypt_key(car)
+                buf = bytearray()
+                for nm, txt in files.items():
+                    nb = nm.encode("utf-8")
+                    db = txt.encode("utf-8")
+                    buf += len(nb).to_bytes(4, "little") + nb
+                    buf += len(db).to_bytes(4, "little")
+                    for k2, byte in enumerate(db):
+                        buf.append((byte + key[k2 % len(key)]) % 256)
+                        buf += b"\0\0\0"
+                return bytes(buf)
+
+            _cars = Path(_tmp_ac) / "content" / "cars"
+            _ers_a = "[KINETIC]\nMAX_KJ_PER_LAP=7000\n"
+            _ers_b = "[KINETIC]\nMAX_KJ_PER_LAP=8000\n"
+            _dt_a = "[GEARS]\nCOUNT=8\n"
+            _dt_b = "[GEARS]\nCOUNT=6\n"
+            # A：只有 data.acd（w17 情况）→ 旧逻辑 None，新逻辑 7000
+            (_cars / "acd_only_car").mkdir(parents=True)
+            (_cars / "acd_only_car" / "data.acd").write_bytes(
+                _mk_acd("acd_only_car", {"ers.ini": _ers_a,
+                                         "drivetrain.ini": _dt_a}))
+            # B：data.acd（7000/8挡）+ 过期 data/（8000/6挡）——rb22 情况 → acd 优先
+            (_cars / "acd_stale_data_car" / "data").mkdir(parents=True)
+            (_cars / "acd_stale_data_car" / "data.acd").write_bytes(
+                _mk_acd("acd_stale_data_car",
+                        {"ers.ini": _ers_a, "drivetrain.ini": _dt_a}))
+            (_cars / "acd_stale_data_car" / "data" / "ers.ini").write_text(
+                _ers_b, encoding="utf-8")
+            (_cars / "acd_stale_data_car" / "data" / "drivetrain.ini").write_text(
+                _dt_b, encoding="utf-8")
+            # C：只有 data/ 目录（sf26 情况）→ 读 data/
+            (_cars / "dir_only_car" / "data").mkdir(parents=True)
+            (_cars / "dir_only_car" / "data" / "ers.ini").write_text(
+                _ers_a, encoding="utf-8")
+            (_cars / "dir_only_car" / "data" / "drivetrain.ini").write_text(
+                _dt_a, encoding="utf-8")
+            (_cars / "empty_car").mkdir(parents=True)
+            _cd.ac_root = lambda: Path(_tmp_ac)
+            _cd.clear_car_data_cache()
+            assert _cd.car_max_kj_per_lap("acd_only_car") == 7000.0, \
+                "只有 data.acd 的车应能读到 MAX_KJ_PER_LAP（w17 情况）"
+            assert _cd.car_gear_count("acd_only_car") == 8
+            assert _cd.car_max_kj_per_lap("acd_stale_data_car") == 7000.0, \
+                "data.acd 应优先于过期的 data/ers.ini（rb22：acd 7000 vs data 8000）"
+            assert _cd.car_gear_count("acd_stale_data_car") == 8, "挡位数也应 acd 优先"
+            assert _cd.car_max_kj_per_lap("dir_only_car") == 7000.0, \
+                "只有 data/ 目录的车应读 data/（sf26 情况）"
+            assert _cd.car_gear_count("dir_only_car") == 8
+            assert _cd.car_max_kj_per_lap("empty_car") is None
+            assert _cd.car_gear_count("empty_car") is None
+            assert _cd.car_max_kj_per_lap("no_such_car_xyz") is None
+            # 空文件条目不能截断解析（真实 acd 里有 0 字节文件）
+            (_cars / "acd_with_empty").mkdir(parents=True)
+            (_cars / "acd_with_empty" / "data.acd").write_bytes(
+                _mk_acd("acd_with_empty",
+                        {"aaa_empty.ini": "", "ers.ini": _ers_a}))
+            assert _cd.car_max_kj_per_lap("acd_with_empty") == 7000.0, \
+                "data.acd 里空文件之后的条目应继续解析"
+            _cd.clear_car_data_cache()
+            # 真实三台车（若本机有 AC）：游戏实际配额应一致（w17/rb22/sf26 都是 7000）
+            _rcars = ((Path(_real_ac_root) / "content" / "cars")
+                      if _real_ac_root is not None else None)
+            if _rcars is not None and all(
+                    (_rcars / c).is_dir()
+                    for c in ("gp_2026_w17", "gp_2026_rb22", "gp_2026_sf26")):
+                _cd.ac_root = lambda: Path(_real_ac_root)
+                _cd.clear_car_data_cache()
+                _vals = {c: _cd.car_max_kj_per_lap(c)
+                         for c in ("gp_2026_w17", "gp_2026_rb22", "gp_2026_sf26")}
+                assert len(set(_vals.values())) == 1 and None not in _vals.values(), \
+                    f"三台车单圈可用电量应一致（data.acd 优先）: {_vals}"
+        finally:
+            _cd.ac_root = _old_ac_root
+            _cd.clear_car_data_cache()
+            _sh.rmtree(_tmp_ac, ignore_errors=True)
         assert d.get("temps") == ["90"] * 4, "胎温不对"
         assert d.get("press") == ["23"] * 4, "胎压不对"
         assert d.get("press_f") == [23.0] * 4, "GT 胎压原值不对"
@@ -1221,7 +1492,7 @@ def selftest() -> int:
         finally:
             p.shutdown()
             w.close()
-        return ("(三态 + 数据 + 差距/参照刷新 + 挡位表/电量数据源 + "
+        return ("(三态 + 数据 + 差距/参照刷新 + 挡位表/电量数据源(data.acd优先) + "
                 "参数弹窗 + 悬浮窗 + 视图切换 OK)")
     report("live_dashboard", _live_dashboard)
 

@@ -2427,12 +2427,21 @@ class App(QMainWindow):
             cand = [l for l in self._group_laps() if l.n_samples > 5]
             target = cand[0] if cand else None
         if target is not None:
-            for i in range(self.tree.topLevelItemCount()):
-                it = self.tree.topLevelItem(i)
-                if it.data(0, Qt.UserRole) is target:
-                    self.tree.setCurrentItem(it)
-                    self.tree.scrollToItem(it)
-                    break
+            # 2026-12-26：选行期间屏蔽 tree 信号 —— setCurrentItem 会发
+            # itemSelectionChanged → `_on_select` 完整绘制一次，末尾还会再
+            # 调一次 `_on_select()`，等于每次加载画两遍（pikes 双圈文件实测
+            # 多耗 ~3s）。静默选行，最后统一刷新一次。
+            blocked = self.tree.signalsBlocked()
+            self.tree.blockSignals(True)
+            try:
+                for i in range(self.tree.topLevelItemCount()):
+                    it = self.tree.topLevelItem(i)
+                    if it.data(0, Qt.UserRole) is target:
+                        self.tree.setCurrentItem(it)
+                        self.tree.scrollToItem(it)
+                        break
+            finally:
+                self.tree.blockSignals(blocked)
         self._on_select()
 
     def _pick(self, laps: list[Lap]) -> Lap | None:
@@ -2517,6 +2526,7 @@ class App(QMainWindow):
         by_sess: dict[int, tuple[Session, list[Lap]]] = {}
         for s, l in pairs:
             by_sess.setdefault(id(s), (s, []))[1].append(l)
+        best_writes: dict[str, tuple[Session, Lap]] = {}
 
         for s, laps in by_sess.values():
             tl = s.track_length
@@ -2539,19 +2549,41 @@ class App(QMainWindow):
                     # 破纪录 → 把这圈落成独立的最快圈文件（覆盖旧的）。
                     # 只在圈速**真的刷新**时写，分段刷新不写（否则会用
                     # 一圈"分段快但圈速不快"的数据覆盖最快圈）。
+                    # 2026-12-26：先记候选，循环结束**每个 key 只写最终最快圈**
+                    # （原来每个"暂时最快"都写一次十几 MB 文件，pikes 首次
+                    #  加载要写 4 次 ≈ 3s；同一 key 路径相同，中间写完全被覆盖）。
                     cur = get_record(self._records, key)
                     if abs(cur.get("lap", 0.0) - lap.lap_time_s) < 1e-6:
-                        try:
-                            write_best_lap(s, lap, key)
-                        except Exception as e:
-                            self._rejected.append(
-                                (self._lap_label(lap), f"最快圈存档失败: {e}"))
+                        best_writes[key] = (s, lap)
+
+        for key, (s, lap) in best_writes.items():
+            try:
+                write_best_lap(s, lap, key)
+            except Exception as e:
+                self._rejected.append(
+                    (self._lap_label(lap), f"最快圈存档失败: {e}"))
 
         self._session_new_record = any_new
         if any_new:
             save_records(self._records)
 
     def _fill_laps(self) -> None:
+        """重建圈次表（2026-12-26：期间屏蔽 tree 信号）。
+
+        `tree.clear()` 在已有选中行时会发 `itemSelectionChanged` →
+        `_on_select` 拿到空圈列表做一次"空绘制"；pikes 这类多圈数据下
+        `plots.draw(sess, [])` 会走到 `_mini_context` 并抛 IndexError
+        （信号回调里的隐藏异常），同时白白拖慢加载。这里统一屏蔽信号，
+        由调用方在填完后统一调一次 `_on_select()`。
+        """
+        blocked = self.tree.signalsBlocked()
+        self.tree.blockSignals(True)
+        try:
+            self._fill_laps_body()
+        finally:
+            self.tree.blockSignals(blocked)
+
+    def _fill_laps_body(self) -> None:
         self.tree.clear()
         if not self._sess:
             return

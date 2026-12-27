@@ -25,6 +25,8 @@ from collections import deque
 from ctypes import wintypes as W
 from pathlib import Path
 
+import numpy as np
+
 from .session import Frame, Lap, Session, fmt_laptime
 from .structures import (PHYSICS_SIZE, GRAPHICS_SIZE, STATIC_SIZE,
                          parse_graphics, parse_physics, parse_static)
@@ -707,42 +709,66 @@ class LiveSession:
 # ==================================================================== 存档
 
 def _frames_to_parsed(frames: list[Frame]) -> dict:
-    """把 Frame 列表转成可 JSON 序列化的字典。"""
+    """把 Frame 列表转成可 JSON 序列化的字典。
+
+    2026-12-26 优化：原来每个带小数的列都用 Python 列表推导逐值 round
+    （一圈 2 万帧 × 17 列 ≈ 34 万次 round，4 次写最快圈 136 万次、0.5s+）；
+    改成 `np.fromiter` 批量取列 + `np.round(...).tolist()`，结果仍是普通
+    Python float/int 列表，JSON 结构不变。
+    """
+    n = len(frames)
+
+    def _floats(attr):
+        return np.fromiter((getattr(f, attr) for f in frames),
+                           dtype=float, count=n)
+
+    def _ints(attr):
+        return np.fromiter((getattr(f, attr) for f in frames),
+                           dtype=np.int64, count=n).tolist()
+
+    def _round(attr, nd):
+        if n == 0:
+            return []
+        return np.round(_floats(attr), nd).tolist()
+
+    def _tuples(attr):
+        return [list(getattr(f, attr)) for f in frames]
+
     return {
-        "kmh": [round(f.kmh, 3) for f in frames],
-        "rpm": [f.rpm for f in frames],
-        "gear": [f.gear for f in frames],
-        "gas": [round(f.gas, 4) for f in frames],
-        "brake": [round(f.brake, 4) for f in frames],
-        "steer": [round(f.steer, 5) for f in frames],
-        "ncp": [round(f.ncp, 6) for f in frames],
-        "dist": [round(f.dist, 2) for f in frames],
-        "x": [round(f.x, 2) for f in frames],
-        "y": [round(f.y, 2) for f in frames],
-        "z": [round(f.z, 2) for f in frames],
-        "ersCharge": [round(f.ersCharge, 5) for f in frames],
-        "ersCharging": [f.ersCharging for f in frames],
-        "ersPowerLevel": [f.ersPowerLevel for f in frames],
-        "ersRecoveryLevel": [f.ersRecoveryLevel for f in frames],
-        "inPit": [f.inPit for f in frames],
-        "inPitLane": [f.inPitLane for f in frames],
-        "flag": [f.flag for f in frames],
-        "penalty": [round(f.penalty, 3) for f in frames],
-        "sector": [f.sector for f in frames],
-        "lastSectorMs": [f.lastSectorMs for f in frames],
+        "kmh": _round("kmh", 3),
+        "rpm": _ints("rpm"),
+        "gear": _ints("gear"),
+        "gas": _round("gas", 4),
+        "brake": _round("brake", 4),
+        "steer": _round("steer", 5),
+        "ncp": _round("ncp", 6),
+        "dist": _round("dist", 2),
+        "x": _round("x", 2),
+        "y": _round("y", 2),
+        "z": _round("z", 2),
+        "ersCharge": _round("ersCharge", 5),
+        "ersCharging": _ints("ersCharging"),
+        "ersPowerLevel": _ints("ersPowerLevel"),
+        "ersRecoveryLevel": _ints("ersRecoveryLevel"),
+        "inPit": _ints("inPit"),
+        "inPitLane": _ints("inPitLane"),
+        "flag": _ints("flag"),
+        "penalty": _round("penalty", 3),
+        "sector": _ints("sector"),
+        "lastSectorMs": _ints("lastSectorMs"),
         # 游戏内计时（圈边界的权威来源，见 session.Frame 的说明）
-        "completedLaps": [f.completedLaps for f in frames],
-        "lastLapMs": [f.lastLapMs for f in frames],
-        "accGx": [round(f.accGx, 4) for f in frames],
-        "accGy": [round(f.accGy, 4) for f in frames],
-        "accGz": [round(f.accGz, 4) for f in frames],
-        "tyresPressure": [list(f.tyresPressure) for f in frames],
-        "tyresCoreTemp": [list(f.tyresCoreTemp) for f in frames],
-        "tyresTempI": [list(f.tyresTempI) for f in frames],
-        "tyresTempM": [list(f.tyresTempM) for f in frames],
-        "tyresTempO": [list(f.tyresTempO) for f in frames],
-        "tyresWear": [list(f.tyresWear) for f in frames],
-        "brakeTemp": [list(f.brakeTemp) for f in frames],
+        "completedLaps": _ints("completedLaps"),
+        "lastLapMs": _ints("lastLapMs"),
+        "accGx": _round("accGx", 4),
+        "accGy": _round("accGy", 4),
+        "accGz": _round("accGz", 4),
+        "tyresPressure": _tuples("tyresPressure"),
+        "tyresCoreTemp": _tuples("tyresCoreTemp"),
+        "tyresTempI": _tuples("tyresTempI"),
+        "tyresTempM": _tuples("tyresTempM"),
+        "tyresTempO": _tuples("tyresTempO"),
+        "tyresWear": _tuples("tyresWear"),
+        "brakeTemp": _tuples("brakeTemp"),
         # 车身姿态 + 四轮滑移率（2026-12-08 新增）
         #
         # ⚠ **写盘的键名是回放读取的依据**：`_load_from_parsed` 靠
@@ -750,10 +776,10 @@ def _frames_to_parsed(frames: list[Frame]) -> dict:
         # 因为水平直道上 pitch 本来就是 0）。所以这里的键名不能改，
         # 也不能为了省体积在没数据时省略 —— 省略就等于"老存档"，
         # 界面会正确地显示"无姿态数据"。
-        "pitch": [round(f.pitch, 5) for f in frames],
-        "roll": [round(f.roll, 5) for f in frames],
-        "heading": [round(f.heading, 5) for f in frames],
-        "wheelSlip": [list(f.wheelSlip) for f in frames],
+        "pitch": _round("pitch", 5),
+        "roll": _round("roll", 5),
+        "heading": _round("heading", 5),
+        "wheelSlip": _tuples("wheelSlip"),
     }
 
 

@@ -928,10 +928,23 @@ class TrackPanel(QWidget):
             u, v, _ = self._to_plot(x, z)
             col = LAP_COLORS[k % len(LAP_COLORS)]
             is_best = lap is best
+            # 2026-12-27：多圈叠加是 plot 连线 —— 相邻帧世界坐标跳变 >50 m
+            # （车辆传送 / 回放跳变）必须断线，否则画成跨图长线（pikes 实测
+            # 橙线）。在跳变后一帧插入 NaN，并改用 connect="finite" 才真正断开
+            # （connect="all" 时 pyqtgraph 会把 NaN 两侧直接连起来）。
+            _step = np.hypot(np.diff(x), np.diff(z))
+            _big = np.flatnonzero(_step > 50.0)
+            if len(_big):
+                _br = _big + 1
+                u = np.insert(u, _br, np.nan)
+                v = np.insert(v, _br, np.nan)
+                _conn = "finite"
+            else:
+                _conn = "all"
             # 线宽拉开档次：最快圈 3.2，其他 1.6 —— 圈多时细线全糊成一团
             self._pi.plot(u, v, pen=_pen(col, 3.2 if is_best else 1.6,
                                          1.0 if is_best else 0.7),
-                          z=10 if is_best else 5)
+                          z=10 if is_best else 5, connect=_conn)
             total += 1
 
         # 图例

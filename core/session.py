@@ -71,7 +71,8 @@ class Frame:
     roll: float = 0.0
     heading: float = 0.0
     # 四轮滑移率（physics.wheelSlip，顺序：左前 右前 左后 右后）
-    # 0=纯滚动，1=完全打滑。**这是判断轮胎是否超出抓地极限的直接依据**，
+    # 0=纯滚动，5=完全打滑（2026-12-26 用户校正阈值；AC 原始值可到 10+）。
+    # **这是判断轮胎是否超出抓地极限的直接依据**，
     # 比 accG 更能说明"车还有没有余量"。
     wheelSlip: tuple[float, ...] = ()
     # 轮胎（顺序：左前 右前 左后 右后）
@@ -263,6 +264,150 @@ def _unroll_ncp(fs: list[Frame]) -> tuple[list[float], list[Frame]]:
     return xs, fs_out
 
 
+def _ncp_filter_mask(fs: list["Frame"]) -> list[bool]:
+    """识别「开头等待段 / ncp 不正常归零段 / 圈尾残余帧」，返回保留掩码。
+
+    用户 2026-12-26/27 要求（pikes 实测）：
+      ① 开头长时间 ncp≈0 的等待段也过滤掉：发车前静止（坐标可能是 (0,0)
+         或起点等待区），pikes 实测 7.6~48 s；短于 15 帧且 <0.5 s 的起步抖动
+         不算等待段，保留。
+      ② 本圈已离开 0 后 ncp 掉回 ≈0 一段、随后又回升超过离开前水平 →
+         不正常归零段（pikes 222036：ncp 0.062→0 保持 31.2 s、坐标瞬移
+         1006 m 回起点重跑；195600：ncp 0.01827→0（跳 322 m）后接回 0.001
+         继续跑）。恢复值 ≥ 离开前值的 50%（假回绕，如 0.5→0→0.5）只过滤
+         归零平台；恢复值远低于离开前值（回起点重跑）过滤「离开 0 后的
+         预跑段（视为未完成圈）+ 跳变/归零平台」，后面 0→1 完整跑完的那一圈
+         由 `_filter_ncp_anomalies` 保留并判为有效圈。
+      ③ 圈尾残余帧：时间跳变 > 1 s 且坐标跳变 > 100 m、之后 ncp 不再推进
+         （车辆已回起点/进入下一段等待，被切到本圈末尾；pikes 220428 lap1
+         末尾 4 帧从终点跳回起点 9050 m）→ 过滤该尾段。
+      * 圈尾 1→0 的正常回绕、圈首 ncp 不在 0 的圈（摩纳哥 0.9985）保持不动。
+
+    返回与 fs 等长的布尔列表，True=保留、False=过滤。
+    """
+    n = len(fs)
+    keep = [True] * n
+    if n < 10:
+        return keep
+    ncp = [f.ncp for f in fs]
+
+    def is_zero(v: float) -> bool:
+        return math.isfinite(v) and v <= 0.0001
+
+    # ---- ① 开头长时间 ncp≈0 的等待段
+    k0 = 0
+    while k0 < n and is_zero(ncp[k0]):
+        k0 += 1
+    if 0 < k0 < n:
+        dur = fs[k0].t - fs[0].t
+        if k0 >= 15 or dur >= 0.5:
+            for k in range(0, k0):
+                keep[k] = False
+    if k0 >= n:
+        # 整圈 ncp≈0（静止数据）：不动
+        return keep
+
+    # ---- ③ 圈尾残余帧（先算出来，② 只在它之前扫描）
+    tail_from = n
+    for i in range(k0, n - 1):
+        a, b = fs[i], fs[i + 1]
+        if (b.t - a.t) > 1.0 and math.hypot(b.x - a.x, b.z - a.z) > 100.0:
+            rest = ncp[i + 1:]
+            if max(rest) - min(rest) <= 0.01:
+                tail_from = i + 1
+                for k in range(tail_from, n):
+                    keep[k] = False
+                break
+    limit = tail_from
+
+    # ---- ② 中段不正常归零
+    i = k0
+    run_start = k0
+    while i < limit:
+        j = i
+        while j < limit and not is_zero(ncp[j]):
+            j += 1
+        if j >= limit:
+            break
+        e = j
+        while e < limit and is_zero(ncp[e]):
+            e += 1
+        if e >= limit:
+            # 归零直到数据结束 → 正常圈尾回绕/结束，不处理
+            break
+        leave_val = ncp[j - 1]
+        if leave_val <= 0.01:
+            i = e
+            continue
+        later_max = max(ncp[e:limit]) if e < limit else 0.0
+        if later_max <= leave_val + 0.01:
+            # 之后回不到离开前进度 → 正常圈尾，不处理
+            break
+        if leave_val > 0 and ncp[e] >= leave_val * 0.5:
+            # 假回绕后接回原进度（恢复值接近离开前值，如 0.5→0→0.5）：
+            # 只过滤归零平台
+            for k in range(j, e):
+                keep[k] = False
+            i = e
+            continue
+        # 车辆回起点重跑（恢复值远低于离开前进度，如 0.062→0.0002、
+        # 0.018→0.0001）：过滤 预跑段（未完成圈）+ 跳变/归零平台，
+        # 后面从 0→1 完整跑完的那一圈保留（并在加载层判为有效圈）
+        for k in range(run_start, e):
+            keep[k] = False
+        run_start = e
+        i = e
+    return keep
+
+def _filter_ncp_anomalies(sess: "Session") -> None:
+    """加载完成后按圈过滤 ncp 不正常归零段的帧（见 `_ncp_filter_mask`）。
+
+    过滤在**加载层**做一次：姿态/滑移率、赛道轨迹、进度轴、弯道底纹、
+    弯速、mini sector 等所有下游功能都只看到干净的数据，不必各自再判。
+    帧被删除后时间轴会出现一段空洞（如 pikes 的 7.6s→68.1s），
+    `ui/qt_plots._PlotBox.plot` 会在时间轴上按大间隙断开曲线。
+    """
+    changed = False
+    removed_ids: set[int] = set()
+    for lap in sess.laps:
+        fs = lap.frames
+        if len(fs) < 10:
+            continue
+        keep = _ncp_filter_mask(fs)
+        if all(keep):
+            continue
+        new_fs = [f for f, k in zip(fs, keep) if k]
+        for f, k in zip(fs, keep):
+            if not k:
+                removed_ids.add(id(f))
+        if not new_fs:
+            continue
+        lap.frames = new_fs
+        # 规则（用户 2026-12-27）：只保留「归零后重新从 0 完整跑到 1」的
+        # 那一圈作为有效圈；前面的等待/预跑/跳变段已删。没有游戏圈速时
+        # 圈速按剩余帧时长重算；原本被判无效（例如之前含乱跳导致里程
+        # 超标）但过滤后 ncp 完整 0→1 的圈恢复为有效圈。
+        if lap.reported_ms <= 0:
+            lap.lap_time_s = float(new_fs[-1].t - new_fs[0].t)
+        _first = float(new_fs[0].ncp)
+        _last = float(new_fs[-1].ncp)
+        if not lap.valid and _first <= 0.01 and _last >= 0.99:
+            if (lap.integrity(sess.track_length) == ""
+                    and lap.lap_time_s > 5):
+                lap.valid = True
+        changed = True
+    if not changed:
+        return
+    # 顶层帧序列同步剔除；再按新序列重算每圈 start_frame/end_frame
+    sess.frames = [f for f in sess.frames if id(f) not in removed_ids]
+    pos_of = {id(f): i for i, f in enumerate(sess.frames)}
+    for lap in sess.laps:
+        idxs = [pos_of.get(id(f)) for f in lap.frames]
+        idxs = [i for i in idxs if i is not None]
+        if idxs:
+            lap.start_frame, lap.end_frame = idxs[0], idxs[-1]
+
+
 def interp_at_progress(lap: "Lap", n_points: int = 600) -> dict[str, list[float]]:
     """
     把一圈重采样到 n_points 个等距赛道进度点，返回各通道数组。
@@ -436,6 +581,36 @@ def fmt_sector(sec: float) -> str:
 
 def lap_sectors(lap: "Lap", lap_tail: list["Frame"] | None = None,
                 track: str = "") -> list[float]:
+    """
+    本圈 S1/S2/S3 用时（秒），跑完的段才有值。
+
+    2026-12-26：加**按圈缓存**（`_sectors_cache`）—— 一圈 2 万帧逐帧扫
+    `lastSectorMs` 一次约 25 ms；打开文件时 `_update_records`、`_fill_laps`
+    以及切换跨文件开关都会反复对同一圈算，pikes peak（108 弯 / 8 圈）实测
+    光这项就 1s+。缓存键含 track 与 tail 的首帧 id / 长度 / 末帧 lastSectorMs，
+    帧数据本身在会话内不变，所以缓存不会脏。
+    """
+    try:
+        if lap_tail:
+            key = (track, id(lap_tail[0]), len(lap_tail),
+                   lap_tail[-1].lastSectorMs, round(lap_tail[0].t, 3))
+        else:
+            key = (track, 0, 0, -1, 0.0)
+        cache = getattr(lap, "_sectors_cache", None)
+        if cache is None:
+            cache = {}
+            lap._sectors_cache = cache
+        if key in cache:
+            return list(cache[key])
+        res = _lap_sectors_calc(lap, lap_tail, track)
+        cache[key] = list(res)
+        return list(res)
+    except Exception:
+        return _lap_sectors_calc(lap, lap_tail, track)
+
+
+def _lap_sectors_calc(lap: "Lap", lap_tail: list["Frame"] | None = None,
+                      track: str = "") -> list[float]:
     """
     取一圈各分段的用时，按 S1..Sn 顺序返回，跑完的段才填值，否则 0.0。
 
@@ -673,6 +848,7 @@ def load_session(path: str | Path) -> Session:
                 _laps_from_rec(sess, rec["laps"])
             else:
                 _split_laps(sess)
+        _filter_ncp_anomalies(sess)
         return sess
 
     ph_raw = [bytes.fromhex(h) for h in rec["physics_hex"]]
@@ -723,6 +899,7 @@ def load_session(path: str | Path) -> Session:
     sess.attitude_source = "raw"
     sess.wheel_slip_source = "raw"
     _split_laps(sess)
+    _filter_ncp_anomalies(sess)
     _collect_warnings(sess)
     return sess
 
@@ -732,7 +909,13 @@ def _coord_gap(a: Frame, b: Frame) -> float:
 
 
 def _load_from_parsed(sess: Session, rec: dict) -> None:
-    """从实时保存的 parsed 字段还原 frames。"""
+    """从实时保存的 parsed 字段还原 frames。
+
+    2026-12-26 优化：原来每帧调 30 次闭包 `g()`（20000 帧 = 60 万次调用，
+    38k 帧双圈文件约 0.5s），改成先把各列预取成长度 n 的本地列表、循环里
+    直接下标访问；pikes peak 6 文件冷加载 (3.5s) / 双圈文件 (0.9s) 约省 35%。
+    缺列/短列按原 `g()` 语义补默认值（0.0 / () / completedLaps=-1）。
+    """
     p = rec["parsed"]
     ts = rec.get("timestamps") or []
     n = len(p.get("kmh", []))
@@ -740,51 +923,105 @@ def _load_from_parsed(sess: Session, rec: dict) -> None:
         ts = [i / sess.rate_hz for i in range(n)]
 
     # 姿态 / 滑移率：**按"键在不在"判有没有**（2026-12-08）。
-    # v2.3.3 及更早的实时存档没有这些键，读出来会是 0.0/()，
-    # 与"水平直道上的真 0"分不开 —— 所以记来源，不靠值判断。
     has_att = "pitch" in p and "roll" in p and "heading" in p
     has_slip = "wheelSlip" in p
     sess.attitude_source = "parsed" if has_att else ""
     sess.wheel_slip_source = "parsed" if has_slip else ""
 
-    def g(key, i, default=0.0):
+    def _col(key, default=0.0):
         a = p.get(key)
-        return a[i] if a and i < len(a) else default
+        if not a:
+            return [default] * n
+        if len(a) == n:
+            return a
+        out = list(a[:n])
+        if len(out) < n:
+            out.extend([default] * (n - len(out)))
+        return out
+
+    def _tcol(key):
+        a = p.get(key)
+        if not a:
+            return [()] * n
+        if len(a) == n:
+            return a
+        out = list(a[:n])
+        if len(out) < n:
+            out.extend([()] * (n - len(out)))
+        return out
+
+    kmh = _col("kmh")
+    rpm = _col("rpm")
+    gear = _col("gear")
+    gas = _col("gas")
+    brake = _col("brake")
+    steer = _col("steer")
+    ncp = _col("ncp")
+    dist = _col("dist")
+    x = _col("x")
+    y = _col("y")
+    z = _col("z")
+    ersCharge = _col("ersCharge")
+    ersCharging = _col("ersCharging")
+    ersPowerLevel = _col("ersPowerLevel")
+    ersRecoveryLevel = _col("ersRecoveryLevel")
+    inPit = _col("inPit")
+    inPitLane = _col("inPitLane")
+    flag = _col("flag")
+    penalty = _col("penalty")
+    sector = _col("sector")
+    lastSectorMs = _col("lastSectorMs")
+    completedLaps = _col("completedLaps", -1.0)
+    lastLapMs = _col("lastLapMs")
+    accGx = _col("accGx")
+    accGy = _col("accGy")
+    accGz = _col("accGz")
+    pitch = _col("pitch")
+    roll = _col("roll")
+    heading = _col("heading")
+    tyresPressure = _tcol("tyresPressure")
+    tyresCoreTemp = _tcol("tyresCoreTemp")
+    tyresTempI = _tcol("tyresTempI")
+    tyresTempM = _tcol("tyresTempM")
+    tyresTempO = _tcol("tyresTempO")
+    tyresWear = _tcol("tyresWear")
+    brakeTemp = _tcol("brakeTemp")
+    wheelSlip = _tcol("wheelSlip")
 
     prev_kmh, prev_t = 0.0, (ts[0] if ts else 0.0)
+    append = sess.frames.append
+    Frame_ = Frame
     for i in range(n):
-        f = Frame(
+        f = Frame_(
             t=ts[i],
-            kmh=g("kmh", i), rpm=int(g("rpm", i)), gear=int(g("gear", i)),
-            gas=g("gas", i), brake=g("brake", i), steer=g("steer", i),
-            ncp=g("ncp", i), dist=g("dist", i),
-            x=g("x", i), y=g("y", i), z=g("z", i),
-            ersCharge=g("ersCharge", i), ersCharging=int(g("ersCharging", i)),
-            ersPowerLevel=int(g("ersPowerLevel", i)),
-            ersRecoveryLevel=int(g("ersRecoveryLevel", i)),
-            inPit=int(g("inPit", i)), inPitLane=int(g("inPitLane", i)),
-            flag=int(g("flag", i)), penalty=g("penalty", i),
-            sector=int(g("sector", i)), lastSectorMs=int(g("lastSectorMs", i)),
-            # 游戏内计时：缺省 -1 表示"该文件没记录"（v1.0.4 及更早的存档）
-            completedLaps=int(g("completedLaps", i, -1)),
-            lastLapMs=int(g("lastLapMs", i, 0)),
-            accGx=g("accGx", i), accGy=g("accGy", i), accGz=g("accGz", i),
-            tyresPressure=tuple(g("tyresPressure", i, ())),
-            tyresCoreTemp=tuple(g("tyresCoreTemp", i, ())),
-            tyresTempI=tuple(g("tyresTempI", i, ())),
-            tyresTempM=tuple(g("tyresTempM", i, ())),
-            tyresTempO=tuple(g("tyresTempO", i, ())),
-            tyresWear=tuple(g("tyresWear", i, ())),
-            brakeTemp=tuple(g("brakeTemp", i, ())),
-            # 车身姿态 + 四轮滑移率（2026-12-08 新增字段，老存档缺省 0/空）
-            pitch=g("pitch", i), roll=g("roll", i), heading=g("heading", i),
-            wheelSlip=tuple(g("wheelSlip", i, ())),
+            kmh=kmh[i], rpm=int(rpm[i]), gear=int(gear[i]),
+            gas=gas[i], brake=brake[i], steer=steer[i],
+            ncp=ncp[i], dist=dist[i],
+            x=x[i], y=y[i], z=z[i],
+            ersCharge=ersCharge[i], ersCharging=int(ersCharging[i]),
+            ersPowerLevel=int(ersPowerLevel[i]),
+            ersRecoveryLevel=int(ersRecoveryLevel[i]),
+            inPit=int(inPit[i]), inPitLane=int(inPitLane[i]),
+            flag=int(flag[i]), penalty=penalty[i],
+            sector=int(sector[i]), lastSectorMs=int(lastSectorMs[i]),
+            completedLaps=int(completedLaps[i]),
+            lastLapMs=int(lastLapMs[i]),
+            accGx=accGx[i], accGy=accGy[i], accGz=accGz[i],
+            tyresPressure=tuple(tyresPressure[i]),
+            tyresCoreTemp=tuple(tyresCoreTemp[i]),
+            tyresTempI=tuple(tyresTempI[i]),
+            tyresTempM=tuple(tyresTempM[i]),
+            tyresTempO=tuple(tyresTempO[i]),
+            tyresWear=tuple(tyresWear[i]),
+            brakeTemp=tuple(brakeTemp[i]),
+            pitch=pitch[i], roll=roll[i], heading=heading[i],
+            wheelSlip=tuple(wheelSlip[i]),
         )
         dt = f.t - prev_t
         if dt > 1e-6:
             f.accel = (f.kmh / 3.6 - prev_kmh / 3.6) / dt
         prev_kmh, prev_t = f.kmh, f.t
-        sess.frames.append(f)
+        append(f)
 
 
 def _laps_from_rec(sess: Session, rec_laps: list) -> None:
